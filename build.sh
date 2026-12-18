@@ -16,7 +16,7 @@ swiftc -O -swift-version 5 \
   -o "$NATIVE_DIR/gyzh-mac-core.new"
 
 mv -f "$NATIVE_DIR/gyzh-mac-core.new" "$NATIVE_DIR/gyzh-mac-core"
-chmod +x "$NATIVE_DIR/gyzh-mac-core" "$ROOT_DIR/src/mcp_server.py" "$ROOT_DIR/tests/verify_v2.py"
+chmod +x "$NATIVE_DIR/gyzh-mac-core" "$ROOT_DIR/src/mcp_server.py" "$ROOT_DIR/tests/verify_v3.py" "$ROOT_DIR/tests/test_unit.py"
 
 echo "[gyzh-app-bridge] Build complete: $(ls -lh "$NATIVE_DIR/gyzh-mac-core" | awk '{print $5, $9}')"
 echo "[gyzh-app-bridge] Permissions check:"

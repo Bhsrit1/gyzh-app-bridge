@@ -1,252 +1,46 @@
 #!/usr/bin/env python3
 """
-gyzh-app-bridge v2.0: Company-grade 4-Layer Universal macOS App Control MCP Server.
-Zero external Python dependencies (pure stdlib JSON-RPC 2.0 + RFC 6455 WebSocket).
+gyzh-app-bridge v3.0.0: Low-Latency Modular macOS Automation MCP Server.
+Zero external Python dependencies (pure stdlib JSON-RPC 2.0 + concurrent dispatch).
 
-Architecture:
-  - Persistent native Swift worker (`gyzh-mac-core serve`) with automatic crash recovery
-    and background Apple Neural Engine (Vision) model warm-up (cuts OCR from 16s -> ~200ms).
-  - L1: Hot-loaded native adapters (`adapters/*.py`) + CDP WebSocket JS eval + AppleScript/JXA
-  - L2: macOS Accessibility (AXUIElement) semantic UI tree, AXPress & AXSetValue
-  - L3: ScreenCaptureKit GPU zero-copy capture + warm NPU OCR + Accelerate vDSP template matching + CGEvent
-  - L4: Reverse-engineering compilation workflow -> drop `.py` in `adapters/` for instant L1 upgrade
+Modules:
+  - worker.py   : Persistent native Swift core (`gyzh-mac-core serve`) + crash auto-recovery
+  - cdp.py      : Zero-dependency RFC 6455 WebSocket CDP scanner & JS evaluator
+  - policy.py   : Per-app allowlist/blocklist, confirmation gates & sliding-window rate limiter
+  - compact.py  : Model-oriented compact @eN DSL view, pagination & incremental diff (~85-90% token reduction)
+  - recipe.py   : Declarative restricted-DSL JSON recipes (zero arbitrary code execution)
+  - re_engine.py: L4 interface reconnaissance & optional adapter validation
 """
-import atexit
-import base64
-import hashlib
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import inspect
 import json
-import logging
-from logging.handlers import RotatingFileHandler
 import os
-import select
-import socket
-import struct
 import subprocess
 import sys
 import threading
 import time
-import urllib.parse
-import urllib.request
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
+
+import cdp
+import compact
+import policy
 import re_engine
+import recipe as recipe_mod
+from worker import CORE_BIN, LOGS_DIR, CoreWorker, logger
 
-CORE_BIN = os.path.join(ROOT_DIR, "native", "gyzh-mac-core")
 ADAPTERS_DIR = os.path.join(ROOT_DIR, "adapters")
-LOGS_DIR = os.path.join(ROOT_DIR, "logs")
-os.makedirs(LOGS_DIR, exist_ok=True)
+RECIPES_DIR = os.path.join(ROOT_DIR, "recipes")
+POLICY_FILE = os.path.join(ROOT_DIR, "policy.json")
 
-# Rotating audit log (5 MB x 3)
-logger = logging.getLogger("gyzh-app-bridge")
-logger.setLevel(logging.INFO)
-_handler = RotatingFileHandler(
-    os.path.join(LOGS_DIR, "bridge.log"), maxBytes=5 * 1024 * 1024, backupCount=3, encoding="utf-8"
-)
-_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-logger.addHandler(_handler)
-
-
-# =============================================================================
-# Persistent Native Swift Worker with Auto-Recovery
-# =============================================================================
-class CoreWorker:
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._proc = None
-        self._req_seq = 0
-        self._ready_info = {}
-        atexit.register(self.stop)
-
-    def _start_locked(self):
-        self._stop_locked()
-        self._proc = subprocess.Popen(
-            [CORE_BIN, "serve"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
-        )
-        # Wait up to 3s for ready handshake
-        rlist, _, _ = select.select([self._proc.stdout], [], [], 3.0)
-        if not rlist:
-            self._stop_locked()
-            raise RuntimeError("gyzh-mac-core serve failed to emit ready banner")
-        line = self._proc.stdout.readline().strip()
-        self._ready_info = json.loads(line) if line else {}
-        logger.info("CoreWorker started pid=%s info=%s", self._proc.pid, self._ready_info)
-
-    def _stop_locked(self):
-        if self._proc is not None:
-            try:
-                if self._proc.poll() is None:
-                    try:
-                        self._proc.stdin.write('{"id":0,"cmd":"shutdown","params":{}}\n')
-                        self._proc.stdin.flush()
-                    except Exception:
-                        pass
-                    self._proc.wait(timeout=1.0)
-            except Exception:
-                try:
-                    self._proc.kill()
-                except Exception:
-                    pass
-            finally:
-                self._proc = None
-
-    def ensure_started(self):
-        with self._lock:
-            if self._proc is None or self._proc.poll() is not None:
-                self._start_locked()
-
-    def stop(self):
-        with self._lock:
-            self._stop_locked()
-
-    def call(self, cmd: str, params: dict = None, timeout: float = 25.0) -> dict:
-        params = params or {}
-        with self._lock:
-            for attempt in range(2):
-                try:
-                    if self._proc is None or self._proc.poll() is not None:
-                        self._start_locked()
-                    self._req_seq += 1
-                    rid = self._req_seq
-                    payload = json.dumps({"id": rid, "cmd": cmd, "params": params}, ensure_ascii=False)
-                    self._proc.stdin.write(payload + "\n")
-                    self._proc.stdin.flush()
-
-                    rlist, _, _ = select.select([self._proc.stdout], [], [], timeout)
-                    if not rlist:
-                        logger.warning("CoreWorker timeout on cmd=%s (attempt %d), restarting", cmd, attempt + 1)
-                        self._stop_locked()
-                        if attempt == 0:
-                            continue
-                        return {"ok": False, "error": f"Native worker timed out after {timeout}s on {cmd}"}
-
-                    raw = self._proc.stdout.readline()
-                    if not raw:
-                        logger.warning("CoreWorker EOF on cmd=%s (attempt %d), restarting", cmd, attempt + 1)
-                        self._stop_locked()
-                        if attempt == 0:
-                            continue
-                        return {"ok": False, "error": f"Native worker crashed on {cmd}"}
-                    return json.loads(raw)
-                except Exception as e:
-                    logger.exception("CoreWorker error on cmd=%s: %s", cmd, e)
-                    self._stop_locked()
-                    if attempt == 1:
-                        return {"ok": False, "error": str(e)}
-            return {"ok": False, "error": "CoreWorker unreachable"}
-
-
-WORKER = CoreWorker()
-
-
-# =============================================================================
-# Zero-Dependency RFC 6455 WebSocket Client for CDP Evaluation
-# =============================================================================
-class SimpleCDPWebSocket:
-    def __init__(self, ws_url: str, timeout: float = 10.0):
-        parsed = urllib.parse.urlparse(ws_url)
-        host = parsed.hostname or "127.0.0.1"
-        port = parsed.port or 80
-        path = parsed.path or "/"
-        if parsed.query:
-            path += "?" + parsed.query
-        self.sock = socket.create_connection((host, port), timeout=timeout)
-        self.sock.settimeout(timeout)
-
-        key = base64.b64encode(os.urandom(16)).decode("ascii")
-        req = (
-            f"GET {path} HTTP/1.1\r\n"
-            f"Host: {host}:{port}\r\n"
-            f"Upgrade: websocket\r\n"
-            f"Connection: Upgrade\r\n"
-            f"Sec-WebSocket-Key: {key}\r\n"
-            f"Sec-WebSocket-Version: 13\r\n\r\n"
-        )
-        self.sock.sendall(req.encode("ascii"))
-
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            chunk = self.sock.recv(4096)
-            if not chunk:
-                raise RuntimeError("WebSocket handshake closed unexpectedly")
-            buf += chunk
-        header, self._leftover = buf.split(b"\r\n\r\n", 1)
-        if b"101" not in header.splitlines()[0]:
-            raise RuntimeError(f"WebSocket handshake rejected: {header.splitlines()[0]!r}")
-
-    def _read_exact(self, n: int) -> bytes:
-        while len(self._leftover) < n:
-            chunk = self.sock.recv(max(4096, n - len(self._leftover)))
-            if not chunk:
-                raise EOFError("WebSocket closed")
-            self._leftover += chunk
-        out, self._leftover = self._leftover[:n], self._leftover[n:]
-        return out
-
-    def send_text(self, text: str):
-        data = text.encode("utf-8")
-        mask = os.urandom(4)
-        length = len(data)
-        header = bytearray([0x81])
-        if length < 126:
-            header.append(0x80 | length)
-        elif length < 65536:
-            header.append(0x80 | 126)
-            header.extend(struct.pack("!H", length))
-        else:
-            header.append(0x80 | 127)
-            header.extend(struct.pack("!Q", length))
-        header.extend(mask)
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
-        self.sock.sendall(bytes(header) + masked)
-
-    def recv_text(self) -> str:
-        fragments = []
-        while True:
-            b1, b2 = self._read_exact(2)
-            fin = (b1 & 0x80) != 0
-            opcode = b1 & 0x0F
-            masked = (b2 & 0x80) != 0
-            length = b2 & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", self._read_exact(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", self._read_exact(8))[0]
-            mask = self._read_exact(4) if masked else None
-            payload = self._read_exact(length)
-            if mask:
-                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-            if opcode == 0x8:  # close
-                raise EOFError("WebSocket close frame")
-            if opcode == 0x9:  # ping -> pong
-                self._send_pong(payload)
-                continue
-            if opcode == 0xA:  # pong
-                continue
-            fragments.append(payload)
-            if fin:
-                return b"".join(fragments).decode("utf-8", "replace")
-
-    def _send_pong(self, payload: bytes):
-        mask = os.urandom(4)
-        header = bytes([0x8A, 0x80 | len(payload)]) + mask
-        masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
-        self.sock.sendall(header + masked)
-
-    def close(self):
-        try:
-            self.sock.close()
-        except Exception:
-            pass
+WORKER = CoreWorker(CORE_BIN)
+POLICY = policy.PolicyEngine(POLICY_FILE)
+SNAPSHOTS = compact.SnapshotStore()
+STDOUT_LOCK = threading.Lock()
 
 
 # =============================================================================
@@ -290,32 +84,52 @@ def match_adapter(app_query: str, bundle_id: str = ""):
     return None, None
 
 
-def scan_cdp_ports(ports=None):
-    ports = ports or list(range(9222, 9232))
-    found = []
-    for p in ports:
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{p}/json/version", timeout=0.25) as resp:
-                ver = json.loads(resp.read().decode("utf-8", "ignore"))
-            with urllib.request.urlopen(f"http://127.0.0.1:{p}/json/list", timeout=0.25) as resp:
-                tabs = json.loads(resp.read().decode("utf-8", "ignore"))
-            found.append({
-                "port": p,
-                "browser": ver.get("Browser", ""),
-                "tabs": [
-                    {
-                        "id": t.get("id", ""),
-                        "title": t.get("title", ""),
-                        "url": t.get("url", ""),
-                        "type": t.get("type", ""),
-                        "wsUrl": t.get("webSocketDebuggerUrl", ""),
-                    }
-                    for t in tabs[:20]
-                ],
-            })
-        except Exception:
-            pass
-    return found
+# =============================================================================
+# Non-Blocking Wait Helper (Yields Worker Lock Between Polls!)
+# =============================================================================
+def _wait_for_nonblocking(args: dict) -> dict:
+    match = str(args.get("match", ""))
+    if not match:
+        return {"ok": False, "error": "Missing match"}
+    app = args.get("app")
+    mode = str(args.get("mode", "auto")).lower()
+    condition = str(args.get("condition", "appear")).lower()
+    timeout_ms = int(args.get("timeout_ms", 5000))
+    interval_ms = max(80, int(args.get("interval_ms", 200)))
+    deadline = time.time() + timeout_ms / 1000.0
+    t0 = time.time()
+    polls = 0
+
+    while True:
+        polls += 1
+        found = None
+        found_layer = ""
+
+        if mode in ("auto", "ax") and app:
+            ax = WORKER.call("ax-find", {"app": app, "match": match, "role": args.get("role"), "topK": 1}, timeout=8.0)
+            if ax.get("ok") and ax.get("candidates"):
+                found = ax["candidates"][0]
+                found_layer = "L2_AX"
+
+        if found is None and mode in ("auto", "ocr"):
+            ocr = WORKER.call("ocr", {
+                "app": app,
+                "windowTitle": args.get("window_title"),
+                "filter": match,
+                "level": args.get("level", "accurate"),
+            }, timeout=25.0)
+            if ocr.get("ok") and ocr.get("items"):
+                found = ocr["items"][0]
+                found_layer = "L3_NPU_OCR"
+
+        elapsed_ms = round((time.time() - t0) * 1000, 1)
+        if condition == "appear" and found is not None:
+            return {"ok": True, "condition": "appear", "layer": found_layer, "polls": polls, "elapsedMs": elapsed_ms, "matched": found}
+        if condition == "disappear" and found is None:
+            return {"ok": True, "condition": "disappear", "polls": polls, "elapsedMs": elapsed_ms}
+        if time.time() >= deadline:
+            return {"ok": False, "error": f"Timeout waiting for '{match}' to {condition}", "polls": polls, "elapsedMs": elapsed_ms}
+        time.sleep(interval_ms / 1000.0)
 
 
 # =============================================================================
@@ -324,24 +138,34 @@ def scan_cdp_ports(ports=None):
 def tool_app_status(_args):
     perms = WORKER.call("permissions")
     ping = WORKER.call("ping")
+    front = WORKER.call("frontmost")
     apps = WORKER.call("list-apps")
+    pol = POLICY.load()
     adapters = {
         aid: {
             "layer": e["meta"]["layer"],
             "description": e["meta"]["description"],
             "actions": list(e["meta"]["actions"].keys()),
-            "file": e["file"],
         }
         for aid, e in load_adapters().items()
         if "meta" in e
     }
+    recipes = [{"id": r["id"], "app": r.get("app", ""), "steps": r.get("steps_count", 0)} for r in recipe_mod.list_recipes(RECIPES_DIR) if "error" not in r]
     return {
         "ok": True,
-        "version": "2.5.0",
-        "core_binary": CORE_BIN,
+        "version": "3.0.0",
+        "frontmost": front if front.get("ok") else None,
         "worker": ping,
         "permissions": perms,
+        "policy": {
+            "mode": pol["mode"],
+            "allow_code_compile": pol["allow_code_compile"],
+            "max_write_actions_per_minute": pol["max_write_actions_per_minute"],
+            "blocked_apps_count": len(pol.get("blocked_apps") or []),
+            "allowed_apps_count": len(pol.get("allowed_apps") or []),
+        },
         "l1_adapters": adapters,
+        "declarative_recipes": recipes,
         "running_apps": apps.get("apps", []) if apps.get("ok") else [],
     }
 
@@ -367,28 +191,22 @@ def tool_app_probe(args):
             if recommended == "L4_NEED_RE":
                 recommended = "L1_CDP_CANDIDATE"
         if core_probe.get("hasAppleScriptDictionary"):
-            channels.append({"layer": "L1_APPLESCRIPT", "note": "Exposes .sdef AppleScript dictionary (use app_applescript)"})
+            channels.append({"layer": "L1_APPLESCRIPT", "note": "Exposes .sdef AppleScript dictionary"})
             if recommended == "L4_NEED_RE":
                 recommended = "L1_APPLESCRIPT"
         if core_probe.get("axSampleCount", 0) >= 3:
-            channels.append({"layer": "L2_AX_TREE", "sample_nodes": core_probe.get("axSampleCount", 0)})
+            channels.append({"layer": "L2_AX_SEMANTIC", "sample_nodes": core_probe.get("axSampleCount", 0)})
             if recommended in ("L4_NEED_RE", "L1_CDP_CANDIDATE"):
-                recommended = "L2_AX_TREE"
+                recommended = "L2_AX_SEMANTIC"
         if core_probe.get("windows"):
             channels.append({"layer": "L3_NPU_OCR_AND_TEMPLATE", "window_count": len(core_probe.get("windows", []))})
             if recommended == "L4_NEED_RE":
                 recommended = "L3_NPU_OCR_AND_TEMPLATE"
 
     auto_re = None
-    # Core rule: if no exposed L1 interface (adapter / AppleScript / CDP) is directly ready,
-    # automatically trigger fast L4 reverse-engineering reconnaissance so low-latency vectors surface immediately.
     has_direct_l1 = any(c["layer"] in ("L1_ADAPTER", "L1_APPLESCRIPT") for c in channels)
     if core_probe.get("ok") and not has_direct_l1:
         auto_re = re_engine.analyze_app(core_probe, deep=False)
-        if auto_re.get("vectors"):
-            best_layer = auto_re["best_vector"]["layer"]
-            if recommended in ("L4_NEED_RE", "L3_NPU_OCR_AND_TEMPLATE", "L1_CDP_CANDIDATE"):
-                recommended = best_layer
 
     return {
         "ok": True,
@@ -401,43 +219,15 @@ def tool_app_probe(args):
     }
 
 
-def tool_app_reverse_analyze(args):
-    app = args.get("app", "")
-    if not app:
-        return {"ok": False, "error": "Missing required parameter: app"}
-    deep = bool(args.get("deep", False))
-    core_probe = WORKER.call("probe", {"app": app})
-    if not core_probe.get("ok"):
-        return core_probe
-    return re_engine.analyze_app(core_probe, deep=deep)
-
-
-def tool_app_compile_adapter(args):
-    adapter_id = args.get("adapter_id", "")
-    code = args.get("code", "")
-    overwrite = bool(args.get("overwrite", False))
-    res = re_engine.compile_and_register_adapter(ADAPTERS_DIR, adapter_id, code, overwrite=overwrite)
-    if not res.get("ok"):
-        return res
-    # Hot-verify by loading adapters immediately
-    loaded = load_adapters()
-    entry = loaded.get(adapter_id)
-    if not entry or "meta" not in entry:
-        return {"ok": False, "error": f"Compiled file failed hot-load: {entry}", "path": res["path"]}
-    return {
-        "ok": True,
-        "adapter_id": adapter_id,
-        "path": res["path"],
-        "hot_loaded": True,
-        "actions": list(entry["meta"].get("actions", {}).keys()),
-    }
-
-
 def tool_app_inspect(args):
     app = args.get("app")
     mode = args.get("mode", "auto")
     text_filter = args.get("filter")
     window_title = args.get("window_title")
+    use_compact = bool(args.get("compact", True))
+    use_diff = bool(args.get("diff", False))
+    offset = int(args.get("offset", 0))
+    limit = int(args.get("limit", 60))
 
     if mode == "capture":
         save_path = args.get("save_path") or os.path.join(LOGS_DIR, f"cap_{int(time.time()*1000)}.png")
@@ -448,12 +238,18 @@ def tool_app_inspect(args):
         res = WORKER.call("ax-tree", {
             "app": app,
             "depth": int(args.get("depth", 6)),
-            "max": int(args.get("max", 120)),
+            "max": int(args.get("max", 180)),
+            "maxValLen": int(args.get("max_val_len", 160)),
+            "interactiveOnly": bool(args.get("interactive_only", False)),
+            "aggregate": bool(args.get("aggregate", True)),
             "filter": text_filter,
             "role": args.get("role"),
+            "assignRefs": True,
         })
         if res.get("ok") and (res.get("count", 0) > 0 or mode == "ax"):
-            return {"ok": True, "layer": "L2_AX_TREE", "data": res}
+            return compact.pack_inspect_response(
+                "L2_AX_TREE", res, app=app, compact=use_compact, diff=use_diff, offset=offset, limit=limit, store=SNAPSHOTS
+            )
 
     res = WORKER.call("ocr", {
         "app": app,
@@ -463,7 +259,9 @@ def tool_app_inspect(args):
         "filter": text_filter,
         "savePath": args.get("save_path"),
     }, timeout=30.0)
-    return {"ok": res.get("ok", False), "layer": "L3_NPU_OCR", "data": res}
+    return compact.pack_inspect_response(
+        "L3_NPU_OCR", res, app=app or "screen", compact=use_compact, diff=use_diff, offset=offset, limit=limit, store=SNAPSHOTS
+    )
 
 
 def tool_app_find_image(args):
@@ -485,6 +283,7 @@ def tool_app_find_image(args):
             "y": res["cy"],
             "button": args.get("button", "left"),
             "clicks": int(args.get("clicks", 1)),
+            "restoreCursor": bool(args.get("restore_cursor", False)),
         })
         res["click"] = clk
     return {"ok": res.get("ok", False), "layer": "L3_ACCELERATE_TEMPLATE", "data": res}
@@ -497,6 +296,41 @@ def tool_app_act(args):
     if action == "focus":
         return WORKER.call("focus", {"app": app})
 
+    if action == "ax_find":
+        res = WORKER.call("ax-find", {
+            "app": app,
+            "match": str(args.get("match", "")),
+            "role": args.get("role"),
+            "pathHint": args.get("path_hint"),
+            "topK": int(args.get("top_k", 5)),
+            "depth": int(args.get("depth", 8)),
+        })
+        if res.get("ok") and args.get("compact", True):
+            lines = [
+                f"{c['ref']} (score={int(c['score'])}) {compact.format_ax_line(c)} path={c['path']}"
+                for c in res.get("candidates", [])
+            ]
+            return {
+                "ok": True,
+                "layer": "L2_AX_SEMANTIC",
+                "ambiguous": res.get("ambiguous", False),
+                "totalMatched": res.get("totalMatched", 0),
+                "candidates_view": "\n".join(lines),
+                "refs": [c["ref"] for c in res.get("candidates", [])],
+            }
+        return res
+
+    if action == "click_ref":
+        ref = str(args.get("ref", ""))
+        if not ref:
+            return {"ok": False, "error": "Missing ref (e.g. '@e1')"}
+        return WORKER.call("ax-act-ref", {
+            "ref": ref,
+            "op": "press",
+            "verify": bool(args.get("verify", True)),
+            "restoreCursor": bool(args.get("restore_cursor", False)),
+        })
+
     if action == "click_xy":
         if app and args.get("focus", False):
             WORKER.call("focus", {"app": app})
@@ -507,6 +341,7 @@ def tool_app_act(args):
             "button": args.get("button", "left"),
             "clicks": int(args.get("clicks", 1)),
             "modifiers": args.get("modifiers") or [],
+            "restoreCursor": bool(args.get("restore_cursor", False)),
         })
 
     if action == "drag":
@@ -530,12 +365,21 @@ def tool_app_act(args):
         return WORKER.call("scroll", p)
 
     if action == "ax_set_value":
+        if args.get("ref"):
+            return WORKER.call("ax-act-ref", {
+                "ref": str(args["ref"]),
+                "op": "set_value",
+                "text": str(args.get("text", "")),
+                "verify": bool(args.get("verify", True)),
+            })
         return WORKER.call("ax-set-value", {
             "app": app,
             "match": args.get("match", ""),
             "role": args.get("role", "AXTextField"),
+            "pathHint": args.get("path_hint"),
             "text": str(args.get("text", "")),
             "enter": bool(args.get("enter", False)),
+            "verify": bool(args.get("verify", True)),
         })
 
     if action == "type":
@@ -555,15 +399,7 @@ def tool_app_act(args):
         return WORKER.call("hotkey", {"keys": str(args.get("keys", ""))})
 
     if action == "wait_for":
-        return WORKER.call("wait-for", {
-            "app": app,
-            "windowTitle": args.get("window_title"),
-            "match": str(args.get("match", "")),
-            "mode": args.get("mode", "auto"),
-            "condition": args.get("condition", "appear"),
-            "timeoutMs": int(args.get("timeout_ms", 5000)),
-            "intervalMs": int(args.get("interval_ms", 200)),
-        }, timeout=max(10.0, int(args.get("timeout_ms", 5000)) / 1000.0 + 5.0))
+        return _wait_for_nonblocking(args)
 
     if action == "click_image":
         return tool_app_find_image({**args, "click": True})
@@ -574,9 +410,19 @@ def tool_app_act(args):
             return {"ok": False, "error": "Missing match"}
         prefer = args.get("mode", "auto")
         if prefer in ("auto", "ax") and app:
-            ax_res = WORKER.call("ax-press", {"app": app, "match": match, "role": args.get("role")})
+            ax_res = WORKER.call("ax-press", {
+                "app": app,
+                "match": match,
+                "role": args.get("role"),
+                "pathHint": args.get("path_hint"),
+                "allowAmbiguous": bool(args.get("allow_ambiguous", True)),
+                "verify": bool(args.get("verify", True)),
+                "restoreCursor": bool(args.get("restore_cursor", False)),
+            })
             if ax_res.get("ok"):
-                return {"ok": True, "layer": "L2_AX_PRESS", "result": ax_res}
+                return {"ok": True, "layer": "L2_AX_SEMANTIC", "result": ax_res}
+            if ax_res.get("ambiguous"):
+                return {"ok": False, "layer": "L2_AX_AMBIGUOUS", **ax_res}
         ocr_res = WORKER.call("ocr", {
             "app": app,
             "windowTitle": args.get("window_title"),
@@ -596,6 +442,7 @@ def tool_app_act(args):
             "x": hit["cx"], "y": hit["cy"],
             "button": args.get("button", "left"),
             "clicks": int(args.get("clicks", 1)),
+            "restoreCursor": bool(args.get("restore_cursor", False)),
         })
         return {"ok": clk.get("ok", False), "layer": "L3_NPU_OCR_CLICK", "matched": hit, "click": clk}
 
@@ -616,7 +463,7 @@ def tool_app_adapter_call(args):
         if len(sig.parameters) >= 3:
             ctx = {
                 "core": WORKER.call,
-                "cdp_eval": tool_app_cdp_eval,
+                "cdp_eval": cdp.eval_cdp,
                 "applescript": tool_app_applescript,
             }
             return fn(action, params, ctx)
@@ -628,83 +475,12 @@ def tool_app_adapter_call(args):
 def tool_app_cdp_probe(args):
     ports = args.get("ports")
     ports = [int(p) for p in ports] if isinstance(ports, list) and ports else None
-    found = scan_cdp_ports(ports)
+    found = cdp.scan_cdp_ports(ports)
     return {"ok": True, "count": len(found), "endpoints": found}
 
 
 def tool_app_cdp_eval(args):
-    port = int(args.get("port", 9222))
-    expression = args.get("expression", "")
-    if not expression:
-        return {"ok": False, "error": "Missing expression"}
-    url_filter = (args.get("url_filter") or "").lower()
-    title_filter = (args.get("title_filter") or "").lower()
-    await_promise = bool(args.get("await_promise", True))
-    timeout = float(args.get("timeout_sec", 10.0))
-
-    try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=2.0) as resp:
-            tabs = json.loads(resp.read().decode("utf-8", "ignore"))
-    except Exception as e:
-        return {"ok": False, "layer": "L1_CDP", "error": f"Cannot reach CDP port {port}: {e}"}
-
-    candidates = [t for t in tabs if t.get("webSocketDebuggerUrl")]
-    pages = [t for t in candidates if t.get("type") == "page"]
-    pool = pages or candidates
-
-    target = None
-    for t in pool:
-        u = (t.get("url") or "").lower()
-        ti = (t.get("title") or "").lower()
-        if url_filter and url_filter not in u:
-            continue
-        if title_filter and title_filter not in ti:
-            continue
-        target = t
-        break
-    if not target:
-        return {
-            "ok": False, "layer": "L1_CDP",
-            "error": "No matching CDP target",
-            "available": [{"title": t.get("title"), "url": t.get("url"), "type": t.get("type")} for t in pool[:10]],
-        }
-
-    ws = None
-    t0 = time.time()
-    try:
-        ws = SimpleCDPWebSocket(target["webSocketDebuggerUrl"], timeout=timeout)
-        ws.send_text(json.dumps({
-            "id": 1,
-            "method": "Runtime.evaluate",
-            "params": {
-                "expression": expression,
-                "returnByValue": True,
-                "awaitPromise": await_promise,
-            },
-        }))
-        while True:
-            msg = json.loads(ws.recv_text())
-            if msg.get("id") == 1:
-                res = msg.get("result", {})
-                if "exceptionDetails" in res:
-                    return {
-                        "ok": False, "layer": "L1_CDP",
-                        "target": {"title": target.get("title"), "url": target.get("url")},
-                        "exception": res["exceptionDetails"],
-                    }
-                val_obj = res.get("result", {})
-                return {
-                    "ok": True, "layer": "L1_CDP",
-                    "elapsedMs": round((time.time() - t0) * 1000, 1),
-                    "target": {"title": target.get("title"), "url": target.get("url")},
-                    "type": val_obj.get("type"),
-                    "value": val_obj.get("value", val_obj.get("description")),
-                }
-    except Exception as e:
-        return {"ok": False, "layer": "L1_CDP", "error": str(e)}
-    finally:
-        if ws:
-            ws.close()
+    return cdp.eval_cdp(args)
 
 
 def tool_app_applescript(args):
@@ -732,83 +508,170 @@ def tool_app_applescript(args):
         return {"ok": False, "layer": "L1_APPLESCRIPT", "error": str(e)}
 
 
+def _check_expectation(expect: dict, step_result: dict) -> tuple:
+    if not isinstance(expect, dict) or not expect:
+        return True, None
+    blob = json.dumps(step_result, ensure_ascii=False)
+    if "contains" in expect and str(expect["contains"]) not in blob:
+        return False, f"Expectation failed: result did not contain '{expect['contains']}'"
+    if "not_contains" in expect and str(expect["not_contains"]) in blob:
+        return False, f"Expectation failed: result unexpectedly contained '{expect['not_contains']}'"
+    return True, None
+
+
 def tool_app_batch(args):
     steps = args.get("steps") or []
     stop_on_error = bool(args.get("stop_on_error", True))
+    restore_focus = bool(args.get("restore_focus", False))
     default_app = args.get("app")
     if not isinstance(steps, list) or not steps:
         return {"ok": False, "error": "Missing non-empty steps array"}
 
+    prev_front = WORKER.call("frontmost") if restore_focus else None
     t_all = time.time()
     results = []
     all_ok = True
-    for idx, step in enumerate(steps):
-        if not isinstance(step, dict):
-            results.append({"step": idx, "ok": False, "error": "Invalid step object"})
-            all_ok = False
-            if stop_on_error:
-                break
-            continue
-        t0 = time.time()
-        st = dict(step)
-        if default_app and "app" not in st:
-            st["app"] = default_app
-        act = st.get("action", "")
+    failure_snapshot = None
 
-        if act == "sleep_ms":
-            ms = max(0, int(st.get("ms", 100)))
-            time.sleep(ms / 1000.0)
-            r = {"ok": True, "sleptMs": ms}
-        elif act == "adapter":
-            r = tool_app_adapter_call({
-                "adapter": st.get("adapter", ""),
-                "action": st.get("adapter_action") or st.get("method", ""),
-                "params": st.get("params") or {},
-            })
-        elif act == "cdp_eval":
-            r = tool_app_cdp_eval(st)
-        elif act == "applescript":
-            r = tool_app_applescript(st)
-        else:
-            r = tool_app_act(st)
+    try:
+        for idx, step in enumerate(steps):
+            if not isinstance(step, dict):
+                results.append({"step": idx, "ok": False, "error": "Invalid step object"})
+                all_ok = False
+                if stop_on_error:
+                    break
+                continue
+            t0 = time.time()
+            st = dict(step)
+            if default_app and "app" not in st:
+                st["app"] = default_app
+            act = st.get("action", "")
 
-        entry = {"step": idx, "action": act, "elapsedMs": round((time.time() - t0) * 1000, 1), "result": r}
-        results.append(entry)
-        if not r.get("ok"):
-            all_ok = False
-            if stop_on_error:
-                break
+            # Enforce per-step security policy
+            ok_pol, err_pol = POLICY.check_app(st.get("app", ""), is_write=(act not in ("sleep_ms", "inspect", "wait_for", "ax_find")))
+            if not ok_pol:
+                r = {"ok": False, "error": err_pol}
+            elif act == "sleep_ms":
+                ms = max(0, int(st.get("ms", 100)))
+                time.sleep(ms / 1000.0)
+                r = {"ok": True, "sleptMs": ms}
+            elif act == "inspect":
+                r = tool_app_inspect(st)
+            elif act == "adapter":
+                ad_args = {
+                    "adapter": st.get("adapter", ""),
+                    "action": st.get("adapter_action") or st.get("method", ""),
+                    "params": st.get("params") or {},
+                }
+                ok_t, err_t = POLICY.check_tool("app_adapter_call", ad_args)
+                r = tool_app_adapter_call(ad_args) if ok_t else {"ok": False, "error": err_t}
+            elif act == "cdp_eval":
+                ok_t, err_t = POLICY.check_tool("app_cdp_eval", st)
+                r = tool_app_cdp_eval(st) if ok_t else {"ok": False, "error": err_t}
+            elif act == "applescript":
+                ok_t, err_t = POLICY.check_tool("app_applescript", st)
+                r = tool_app_applescript(st) if ok_t else {"ok": False, "error": err_t}
+            else:
+                r = tool_app_act(st)
 
-    return {
+            if r.get("ok") and st.get("expect"):
+                exp_ok, exp_err = _check_expectation(st["expect"], r)
+                if not exp_ok:
+                    r = {**r, "ok": False, "error": exp_err}
+
+            entry = {"step": idx, "action": act, "elapsedMs": round((time.time() - t0) * 1000, 1), "result": r}
+            results.append(entry)
+            if not r.get("ok"):
+                all_ok = False
+                if stop_on_error:
+                    if st.get("app"):
+                        failure_snapshot = tool_app_inspect({"app": st["app"], "mode": "auto", "compact": True, "limit": 20})
+                    break
+    finally:
+        if restore_focus and prev_front and prev_front.get("ok") and prev_front.get("name"):
+            WORKER.call("focus", {"app": prev_front["name"]})
+
+    out = {
         "ok": all_ok,
         "completed": len(results),
         "total": len(steps),
         "elapsedMs": round((time.time() - t_all) * 1000, 1),
+        "focus_restored": bool(restore_focus and prev_front and prev_front.get("ok")),
         "steps": results,
+    }
+    if failure_snapshot is not None:
+        out["failure_snapshot"] = failure_snapshot
+    return out
+
+
+def tool_app_list_recipes(_args):
+    return {"ok": True, "recipes_dir": RECIPES_DIR, "recipes": recipe_mod.list_recipes(RECIPES_DIR)}
+
+
+def tool_app_save_recipe(args):
+    rec = args.get("recipe")
+    if not isinstance(rec, dict):
+        return {"ok": False, "error": "Missing 'recipe' JSON object"}
+    return recipe_mod.save_recipe(RECIPES_DIR, rec, overwrite=bool(args.get("overwrite", False)))
+
+
+def tool_app_run_recipe(args):
+    rid = args.get("recipe_id", "")
+    params = args.get("params") or {}
+    return recipe_mod.run_recipe(RECIPES_DIR, rid, params, tool_app_batch)
+
+
+def tool_app_reverse_analyze(args):
+    app = args.get("app", "")
+    if not app:
+        return {"ok": False, "error": "Missing required parameter: app"}
+    deep = bool(args.get("deep", False))
+    core_probe = WORKER.call("probe", {"app": app})
+    if not core_probe.get("ok"):
+        return core_probe
+    return re_engine.analyze_app(core_probe, deep=deep)
+
+
+def tool_app_compile_adapter(args):
+    adapter_id = args.get("adapter_id", "")
+    code = args.get("code", "")
+    overwrite = bool(args.get("overwrite", False))
+    res = re_engine.compile_and_register_adapter(ADAPTERS_DIR, adapter_id, code, overwrite=overwrite)
+    if not res.get("ok"):
+        return res
+    loaded = load_adapters()
+    entry = loaded.get(adapter_id)
+    if not entry or "meta" not in entry:
+        return {"ok": False, "error": f"Compiled file failed hot-load: {entry}", "path": res["path"]}
+    return {
+        "ok": True,
+        "adapter_id": adapter_id,
+        "path": res["path"],
+        "hot_loaded": True,
+        "actions": list(entry["meta"].get("actions", {}).keys()),
     }
 
 
 def tool_app_register_hint(_args):
     return {
         "ok": True,
+        "preferred_safe_path": "Use app_save_recipe + app_run_recipe (declarative JSON DSL in recipes/, zero arbitrary code execution).",
+        "recipes_dir": RECIPES_DIR,
         "adapters_dir": ADAPTERS_DIR,
-        "instructions": (
-            "Drop a <name>.py into adapters/ defining ADAPTER_META = {id, match_apps, layer, description, actions} "
-            "and def run(action: str, params: dict) -> dict. Automatically hot-loaded on the very next call with zero restart."
-        ),
-        "example_file": os.path.join(ADAPTERS_DIR, "clash_verge.py"),
+        "policy_file": POLICY_FILE,
+        "example_adapter": os.path.join(ADAPTERS_DIR, "clash_verge.py"),
     }
 
 
 TOOLS = [
     {
         "name": "app_status",
-        "description": "Check macOS permissions, persistent Swift worker health & Vision ANE warm-up state, all hot-loaded L1 adapters, and running desktop apps.",
+        "description": "Check frontmost app, permissions, persistent Swift worker health, active security policy, hot-loaded L1 adapters, declarative recipes, and running apps.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "app_probe",
-        "description": "4-layer smart router probe for any macOS app: detects L1 Adapter / Electron CDP / AppleScript .sdef / L2 AXUIElement tree / L3 GPU Capture + NPU OCR.",
+        "description": "4-layer smart router probe for any macOS app; automatically includes L4 recon hints when no direct L1 interface is exposed.",
         "inputSchema": {
             "type": "object",
             "properties": {"app": {"type": "string", "description": "App name, bundle ID, or PID"}},
@@ -817,37 +680,49 @@ TOOLS = [
     },
     {
         "name": "app_inspect",
-        "description": "Inspect UI via L2 AXUIElement tree, warm L3 ScreenCaptureKit + Apple Vision NPU OCR (~200ms), or save window/screen PNG snapshot (mode='capture').",
+        "description": "Inspect UI via deep L2 AX semantic snapshot (@eN refs + composite subtree text) or warm L3 NPU OCR. Defaults to compact=True (~85-90% fewer tokens), supports pagination (offset/limit), interactive_only, and incremental diff=True.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "app": {"type": "string", "description": "App name or PID (omit for full screen)"},
-                "window_title": {"type": "string", "description": "Optional window title substring"},
+                "app": {"type": "string"},
+                "window_title": {"type": "string"},
                 "mode": {"type": "string", "enum": ["auto", "ax", "ocr", "capture"], "default": "auto"},
+                "compact": {"type": "boolean", "default": True},
+                "diff": {"type": "boolean", "default": False},
+                "interactive_only": {"type": "boolean", "default": False},
+                "aggregate": {"type": "boolean", "default": True},
+                "offset": {"type": "integer", "default": 0},
+                "limit": {"type": "integer", "default": 60},
                 "level": {"type": "string", "enum": ["accurate", "fast"], "default": "accurate"},
-                "filter": {"type": "string", "description": "Optional text filter"},
-                "role": {"type": "string", "description": "Optional AX role filter"},
+                "filter": {"type": "string"},
+                "role": {"type": "string"},
                 "depth": {"type": "integer", "default": 6},
-                "max": {"type": "integer", "default": 120},
+                "max": {"type": "integer", "default": 180},
                 "lang": {"type": "string", "default": "zh-Hans,en-US"},
-                "save_path": {"type": "string", "description": "Optional PNG path to save captured image"},
+                "save_path": {"type": "string"},
             },
         },
     },
     {
         "name": "app_act",
-        "description": "Execute action on a macOS app: click_text (L2 AXPress -> L3 NPU OCR), click_xy, click_image, ax_set_value (no-clipboard L2 write), type, hotkey, scroll, drag, focus, wait_for.",
+        "description": "Execute semantic or visual action: ax_find (Top-K scored candidates with @eN refs), click_ref (2ms handle press + verify), click_text (disambiguated L2 AX -> L3 OCR), ax_set_value (no-clipboard write + verify), click_xy, click_image, type, hotkey, scroll, drag, focus, wait_for (non-blocking).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["click_text", "click_xy", "click_image", "ax_set_value", "type", "hotkey", "scroll", "drag", "focus", "wait_for"],
+                    "enum": ["ax_find", "click_ref", "click_text", "click_xy", "click_image", "ax_set_value", "type", "hotkey", "scroll", "drag", "focus", "wait_for"],
                 },
                 "app": {"type": "string"},
                 "window_title": {"type": "string"},
-                "match": {"type": "string", "description": "Text/title for click_text, ax_set_value, or wait_for"},
+                "ref": {"type": "string", "description": "Cached AX handle from app_inspect or ax_find (e.g. '@e1')"},
+                "match": {"type": "string"},
                 "role": {"type": "string"},
+                "path_hint": {"type": "string", "description": "Ancestor path substring to disambiguate AX matches"},
+                "top_k": {"type": "integer", "default": 5},
+                "allow_ambiguous": {"type": "boolean", "default": True},
+                "verify": {"type": "boolean", "default": True},
+                "restore_cursor": {"type": "boolean", "default": False},
                 "mode": {"type": "string", "enum": ["auto", "ax", "ocr"]},
                 "condition": {"type": "string", "enum": ["appear", "disappear"]},
                 "timeout_ms": {"type": "integer"},
@@ -867,18 +742,20 @@ TOOLS = [
                 "force_paste": {"type": "boolean"},
                 "keys": {"type": "string"},
                 "focus": {"type": "boolean"},
+                "compact": {"type": "boolean", "default": True},
             },
             "required": ["action"],
         },
     },
     {
         "name": "app_batch",
-        "description": "Execute a multi-step atomic combo locally in a single RPC (zero LLM roundtrip between steps). Supports all app_act actions plus sleep_ms, adapter, cdp_eval, applescript.",
+        "description": "Execute a multi-step combo in a single RPC with optional restore_focus, per-step expect assertions, and compact failure snapshot.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "app": {"type": "string", "description": "Default target app for steps"},
+                "app": {"type": "string"},
                 "stop_on_error": {"type": "boolean", "default": True},
+                "restore_focus": {"type": "boolean", "default": False},
                 "steps": {"type": "array", "items": {"type": "object"}},
             },
             "required": ["steps"],
@@ -886,15 +763,16 @@ TOOLS = [
     },
     {
         "name": "app_find_image",
-        "description": "Locate a textless icon/button in any window via native Apple Accelerate vDSP pyramid NCC template matching (zero OpenCV dependency, ~30ms). Optionally clicks it.",
+        "description": "Locate a textless icon via native Apple Accelerate vDSP SIMD pyramid NCC template matching (~80ms, zero OpenCV).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "app": {"type": "string"},
                 "window_title": {"type": "string"},
-                "template_path": {"type": "string", "description": "Absolute path to cropped template PNG"},
+                "template_path": {"type": "string"},
                 "threshold": {"type": "number", "default": 0.85},
                 "click": {"type": "boolean", "default": False},
+                "restore_cursor": {"type": "boolean", "default": False},
                 "button": {"type": "string", "enum": ["left", "right", "middle"]},
                 "clicks": {"type": "integer", "default": 1},
             },
@@ -903,7 +781,7 @@ TOOLS = [
     },
     {
         "name": "app_adapter_call",
-        "description": "Invoke a hot-loaded L1 native adapter directly (millisecond, zero-UI background execution).",
+        "description": "Invoke a hot-loaded L1 native adapter directly.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -916,22 +794,19 @@ TOOLS = [
     },
     {
         "name": "app_cdp_probe",
-        "description": "Scan local ports (default 9222-9231) for Electron/Chromium CDP debugging endpoints and target pages.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {"ports": {"type": "array", "items": {"type": "integer"}}},
-        },
+        "description": "Scan local ports (default 9222-9231) for Electron/Chromium CDP debugging endpoints.",
+        "inputSchema": {"type": "object", "properties": {"ports": {"type": "array", "items": {"type": "integer"}}}},
     },
     {
         "name": "app_cdp_eval",
-        "description": "Execute arbitrary JavaScript directly inside any Electron/Chromium CDP target page via zero-dependency RFC 6455 WebSocket (millisecond background DOM/API control).",
+        "description": "Execute JavaScript inside a CDP target page via zero-dependency RFC 6455 WebSocket.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "port": {"type": "integer", "default": 9222},
-                "expression": {"type": "string", "description": "JavaScript expression to evaluate"},
-                "url_filter": {"type": "string", "description": "Optional URL substring to pick target tab"},
-                "title_filter": {"type": "string", "description": "Optional title substring to pick target tab"},
+                "expression": {"type": "string"},
+                "url_filter": {"type": "string"},
+                "title_filter": {"type": "string"},
                 "await_promise": {"type": "boolean", "default": True},
                 "timeout_sec": {"type": "number", "default": 10.0},
             },
@@ -940,7 +815,7 @@ TOOLS = [
     },
     {
         "name": "app_applescript",
-        "description": "Execute native macOS AppleScript or JXA (JavaScript for Automation) to control Finder, Safari, Mail, Notes, Music, System Events, etc. at L1 speed.",
+        "description": "Execute macOS AppleScript or JXA.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -952,25 +827,54 @@ TOOLS = [
         },
     },
     {
-        "name": "app_reverse_analyze",
-        "description": "L4 Auto-Reverse-Engineering Recon for any closed macOS app without public APIs: mines hidden localhost ports, Unix sockets, open SQLite DBs, URL schemes, Electron/CEF/Flutter/Unity stack, XPC services, and (when deep=True) hidden binary localhost RPCs & debug flags.",
+        "name": "app_list_recipes",
+        "description": "List all saved declarative JSON automation recipes in recipes/ (safe restricted DSL, zero arbitrary code).",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "app_save_recipe",
+        "description": "Validate and save a reusable declarative JSON recipe into recipes/ (preferred over arbitrary code compilation).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "app": {"type": "string", "description": "App name, bundle ID, or PID"},
-                "deep": {"type": "boolean", "default": False, "description": "Set true to scan main executable binary for hidden localhost endpoints and CLI debug flags"},
+                "recipe": {"type": "object", "description": "{id, app, description, params, restore_focus, steps}"},
+                "overwrite": {"type": "boolean", "default": False},
+            },
+            "required": ["recipe"],
+        },
+    },
+    {
+        "name": "app_run_recipe",
+        "description": "Execute a saved declarative JSON recipe with parameter interpolation and security policy enforcement.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "recipe_id": {"type": "string"},
+                "params": {"type": "object"},
+            },
+            "required": ["recipe_id"],
+        },
+    },
+    {
+        "name": "app_reverse_analyze",
+        "description": "L4 interface reconnaissance: inspects open localhost ports, Unix sockets, SQLite DBs, URL schemes, framework stack, XPC, and (deep=True) binary flags.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "app": {"type": "string"},
+                "deep": {"type": "boolean", "default": False},
             },
             "required": ["app"],
         },
     },
     {
         "name": "app_compile_adapter",
-        "description": "Validate, atomically write, and hot-load a new L1 Adapter (.py) into adapters/ so a reverse-engineered app is permanently upgraded to millisecond L1 control with zero restart.",
+        "description": "Opt-in policy-gated Python L1 adapter compiler (disabled by default; enable via policy.json allow_code_compile=true or GYZH_ALLOW_CODE_COMPILE=1).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "adapter_id": {"type": "string", "description": "Lowercase snake_case adapter ID (e.g. wechat, doubao)"},
-                "code": {"type": "string", "description": "Complete Python source defining ADAPTER_META and def run(action, params, ctx=None)"},
+                "adapter_id": {"type": "string"},
+                "code": {"type": "string"},
                 "overwrite": {"type": "boolean", "default": False},
             },
             "required": ["adapter_id", "code"],
@@ -978,7 +882,7 @@ TOOLS = [
     },
     {
         "name": "app_register_hint",
-        "description": "Get hot-load L1 adapter specification to permanently compile newly reverse-engineered apps into L1.",
+        "description": "Return declarative recipe and adapter authoring guidelines plus active policy path.",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -994,6 +898,9 @@ HANDLERS = {
     "app_cdp_probe": tool_app_cdp_probe,
     "app_cdp_eval": tool_app_cdp_eval,
     "app_applescript": tool_app_applescript,
+    "app_list_recipes": tool_app_list_recipes,
+    "app_save_recipe": tool_app_save_recipe,
+    "app_run_recipe": tool_app_run_recipe,
     "app_reverse_analyze": tool_app_reverse_analyze,
     "app_compile_adapter": tool_app_compile_adapter,
     "app_register_hint": tool_app_register_hint,
@@ -1001,73 +908,100 @@ HANDLERS = {
 
 
 def send_msg(obj):
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    line = json.dumps(obj, ensure_ascii=False) + "\n"
+    with STDOUT_LOCK:
+        sys.stdout.write(line)
+        sys.stdout.flush()
 
 
-def main():
-    # Pre-launch persistent Swift worker in background thread so Vision ANE warms up immediately
-    # without delaying MCP initialize handshake by even 1 millisecond.
-    threading.Thread(target=WORKER.ensure_started, daemon=True).start()
+def _handle_request(req: dict):
+    req_id = req.get("id")
+    method = req.get("method", "")
+    params = req.get("params") or {}
 
-    for raw in sys.stdin:
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            req = json.loads(raw)
-        except Exception:
-            continue
+    if method == "notifications/initialized":
+        return
 
-        req_id = req.get("id")
-        method = req.get("method", "")
-        params = req.get("params") or {}
+    if method == "initialize":
+        send_msg({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "gyzh-app-bridge", "version": "3.0.0"},
+            },
+        })
+        return
 
-        if method == "notifications/initialized":
-            continue
+    if method == "tools/list":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+        return
 
-        if method == "initialize":
+    if method == "tools/call":
+        name = params.get("name", "")
+        arguments = params.get("arguments") or {}
+        fn = HANDLERS.get(name)
+        t0 = time.time()
+        if not fn:
             send_msg({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "gyzh-app-bridge", "version": "2.5.0"},
-                },
+                "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": f"Unknown tool: {name}"})}], "isError": True},
             })
-        elif method == "tools/list":
-            send_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
-        elif method == "tools/call":
-            name = params.get("name", "")
-            arguments = params.get("arguments") or {}
-            fn = HANDLERS.get(name)
-            t0 = time.time()
-            if not fn:
-                send_msg({
-                    "jsonrpc": "2.0",
-                    "id": req_id,
-                    "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": f"Unknown tool: {name}"})}], "isError": True},
-                })
-            else:
-                try:
-                    res = fn(arguments)
-                    dt = round((time.time() - t0) * 1000, 1)
-                    logger.info("tool=%s ok=%s ms=%s app=%s", name, res.get("ok"), dt, arguments.get("app", "-"))
-                    send_msg({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]},
-                    })
-                except Exception as e:
-                    logger.exception("tool=%s failed: %s", name, e)
-                    send_msg({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(e)})}], "isError": True},
-                    })
-        elif req_id is not None:
-            send_msg({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+            return
+
+        ok_pol, err_pol = POLICY.check_tool(name, arguments)
+        if not ok_pol:
+            logger.warning("POLICY_DENY tool=%s app=%s reason=%s", name, arguments.get("app", "-"), err_pol)
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "policy_denied": True, "error": err_pol}, ensure_ascii=False)}]},
+            })
+            return
+
+        try:
+            res = fn(arguments)
+            dt = round((time.time() - t0) * 1000, 1)
+            logger.info("tool=%s ok=%s ms=%s app=%s", name, res.get("ok"), dt, arguments.get("app", "-"))
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]},
+            })
+        except Exception as e:
+            logger.exception("tool=%s failed: %s", name, e)
+            send_msg({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(e)})}], "isError": True},
+            })
+        return
+
+    if req_id is not None:
+        send_msg({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Method not found: {method}"}})
+
+
+def main():
+    threading.Thread(target=WORKER.ensure_started, daemon=True).start()
+    pool = ThreadPoolExecutor(max_workers=6)
+    futures = []
+    try:
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                req = json.loads(raw)
+            except Exception:
+                continue
+            futures = [f for f in futures if not f.done()]
+            futures.append(pool.submit(_handle_request, req))
+        for fut in futures:
+            fut.result()
+    finally:
+        pool.shutdown(wait=True)
 
 
 if __name__ == "__main__":

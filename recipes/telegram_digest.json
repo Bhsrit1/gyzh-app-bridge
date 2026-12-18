@@ -1,0 +1,28 @@
+{
+  "id": "telegram_digest",
+  "app": "Telegram",
+  "description": "Silent read-only Telegram status and recent messages digest using declarative parameters.",
+  "params": {
+    "limit": {
+      "type": "integer",
+      "default": 5
+    }
+  },
+  "restore_focus": false,
+  "stop_on_error": true,
+  "steps": [
+    {
+      "action": "adapter",
+      "adapter": "telegram",
+      "adapter_action": "status"
+    },
+    {
+      "action": "adapter",
+      "adapter": "telegram",
+      "adapter_action": "read_messages",
+      "params": {
+        "limit": "{{limit}}"
+      }
+    }
+  ]
+}

@@ -1,0 +1,28 @@
+{
+  "mode": "balanced",
+  "allowed_apps": [
+    "Telegram",
+    "Clash Verge",
+    "Google Chrome",
+    "Microsoft Edge",
+    "Finder"
+  ],
+  "blocked_apps": [
+    "keychain access",
+    "钥匙串访问",
+    "1password",
+    "bitwarden",
+    "keepassxc",
+    "passwords",
+    "密码"
+  ],
+  "allow_code_compile": false,
+  "allow_applescript": true,
+  "allow_cdp_eval": true,
+  "max_write_actions_per_minute": 120,
+  "require_confirm_actions": [
+    "send_message",
+    "delete",
+    "shutdown"
+  ]
+}

@@ -2,6 +2,9 @@
 native/gyzh-mac-core
 native/*.new
 
+# Local custom security policy (commit policy.example.json instead)
+policy.json
+
 # Runtime logs & temp captures
 logs/
 *.log

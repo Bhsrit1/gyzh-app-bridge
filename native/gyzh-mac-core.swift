@@ -136,7 +136,6 @@ func captureWithFallback(appQuery: String?, windowTitle: String?) -> CaptureResu
     if let sck = captureWithSCK(appQuery: appQuery, windowTitle: windowTitle) {
         return sck
     }
-    // Fallback to screencapture CLI
     var windowId: Int = 0
     var bounds = CGDisplayBounds(CGMainDisplayID())
     if let q = appQuery, !q.isEmpty {
@@ -258,7 +257,7 @@ func performOCR(appQuery: String?, windowTitle: String?, langSpec: String, level
     ]
 }
 
-// MARK: - Native Accelerate (vDSP) Pyramid NCC Template Matching (Zero OpenCV Dependency)
+// MARK: - Native Accelerate (vDSP) Pyramid NCC Template Matching
 struct GrayBuffer {
     let width: Int
     let height: Int
@@ -334,7 +333,6 @@ func performFindImage(appQuery: String?, windowTitle: String?, templatePath: Str
         return ["ok": false, "error": "Template (\(tplFull.width)x\(tplFull.height)) larger than target (\(srcFull.width)x\(srcFull.height))"]
     }
 
-    // Two-stage pyramid search: 0.25x coarse (if template >= 16px) -> 1.0x fine refinement
     let usePyramid = tplFull.width >= 16 && tplFull.height >= 16 && srcFull.width >= 200 && srcFull.height >= 200
     var candidates: [(x: Int, y: Int, score: Float)] = []
 
@@ -376,16 +374,13 @@ func performFindImage(appQuery: String?, windowTitle: String?, templatePath: Str
             for y in y0...y1 {
                 for x in x0...x1 {
                     let s = nccScore(src: srcFull, tplZeroMean: tzmFull, tplNorm: tnormFull, tw: tplFull.width, th: tplFull.height, x: x, y: y)
-                    if s > bestScore {
-                        bestScore = s; bestX = x; bestY = y
-                    }
+                    if s > bestScore { bestScore = s; bestX = x; bestY = y }
                 }
             }
         }
     } else {
-        let step = 2
-        for y in stride(from: 0, through: maxFY, by: step) {
-            for x in stride(from: 0, through: maxFX, by: step) {
+        for y in stride(from: 0, through: maxFY, by: 2) {
+            for x in stride(from: 0, through: maxFX, by: 2) {
                 let s = nccScore(src: srcFull, tplZeroMean: tzmFull, tplNorm: tnormFull, tw: tplFull.width, th: tplFull.height, x: x, y: y)
                 if s > bestScore { bestScore = s; bestX = x; bestY = y }
             }
@@ -416,12 +411,44 @@ func performFindImage(appQuery: String?, windowTitle: String?, templatePath: Str
     ]
 }
 
-// MARK: - AXUIElement Helpers
+// MARK: - Deep L2 AXUIElement Semantic Engine (Refs + Composite Subtree Text + Disambiguation + Post-Action Verification)
+struct CachedAXRef {
+    let element: AXUIElement
+    let pid: pid_t
+    let appName: String
+    let role: String
+    let label: String
+    let path: String
+}
+
+var axRefCache: [String: CachedAXRef] = [:]
+var axRefSeq: Int = 0
+let maxRefCacheSize = 1500
+
+func registerAXRef(_ elem: AXUIElement, pid: pid_t, appName: String, role: String, label: String, path: String) -> String {
+    if axRefCache.count >= maxRefCacheSize {
+        axRefCache.removeAll(keepingCapacity: true)
+        axRefSeq = 0
+    }
+    axRefSeq += 1
+    let ref = "@e\(axRefSeq)"
+    axRefCache[ref] = CachedAXRef(element: elem, pid: pid, appName: appName, role: role, label: label, path: path)
+    return ref
+}
+
 func axString(_ elem: AXUIElement, _ attr: String) -> String? {
     var val: CFTypeRef?
     guard AXUIElementCopyAttributeValue(elem, attr as CFString, &val) == .success, let v = val else { return nil }
     if let s = v as? String { return s }
     if let n = v as? NSNumber { return n.stringValue }
+    return nil
+}
+
+func axBool(_ elem: AXUIElement, _ attr: String) -> Bool? {
+    var val: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(elem, attr as CFString, &val) == .success, let v = val else { return nil }
+    if let b = v as? Bool { return b }
+    if let n = v as? NSNumber { return n.boolValue }
     return nil
 }
 
@@ -454,73 +481,264 @@ func axChildren(_ elem: AXUIElement) -> [AXUIElement] {
     return []
 }
 
+let interactiveRoles: Set<String> = [
+    "AXButton", "AXTextField", "AXTextArea", "AXMenuItem", "AXCheckBox",
+    "AXPopUpButton", "AXLink", "AXTabGroup", "AXRadioButton", "AXSwitch",
+    "AXSlider", "AXComboBox", "AXDisclosureTriangle", "AXIncrementor", "AXMenuButton"
+]
+
+let containerRolesForAggregate: Set<String> = [
+    "AXRow", "AXCell", "AXGroup", "AXButton", "AXRadioButton", "AXCheckBox", "AXSwitch", "AXList"
+]
+
+func shortRole(_ role: String) -> String {
+    return role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
+}
+
+/// Aggregate shallow descendant static text so composite rows (e.g. System Settings rows) match reliably.
+func aggregateSubtreeText(_ elem: AXUIElement, maxDepth: Int = 2, budget: inout Int) -> [String] {
+    if maxDepth <= 0 || budget <= 0 { return [] }
+    var texts: [String] = []
+    for ch in axChildren(elem) {
+        if budget <= 0 { break }
+        budget -= 1
+        let t = axString(ch, kAXTitleAttribute) ?? ""
+        let d = axString(ch, kAXDescriptionAttribute) ?? ""
+        let v = axString(ch, kAXValueAttribute) ?? ""
+        for piece in [t, d, v] {
+            let trimmed = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed.count <= 120 && !texts.contains(trimmed) {
+                texts.append(trimmed)
+            }
+        }
+        if maxDepth > 1 && texts.count < 6 {
+            let sub = aggregateSubtreeText(ch, maxDepth: maxDepth - 1, budget: &budget)
+            for s in sub where !texts.contains(s) && texts.count < 6 {
+                texts.append(s)
+            }
+        }
+    }
+    return texts
+}
+
 struct AXCollectContext {
     var items: [[String: Any]] = []
     var totalVisited: Int = 0
+    let pid: pid_t
+    let appName: String
     let maxItems: Int
     let maxDepth: Int
     let maxValLen: Int
+    let interactiveOnly: Bool
+    let aggregateChildren: Bool
     let filter: String?
     let roleFilter: String?
+    let assignRefs: Bool
 }
 
-func collectAXNodes(_ elem: AXUIElement, depth: Int, ctx: inout AXCollectContext) {
-    if depth > ctx.maxDepth || ctx.items.count >= ctx.maxItems || ctx.totalVisited > 3000 { return }
+func collectAXNodes(_ elem: AXUIElement, depth: Int, ancestorPath: String, ctx: inout AXCollectContext) {
+    if depth > ctx.maxDepth || ctx.items.count >= ctx.maxItems || ctx.totalVisited > 3500 { return }
     ctx.totalVisited += 1
+
     let role = axString(elem, kAXRoleAttribute) ?? ""
     let title = axString(elem, kAXTitleAttribute) ?? ""
     let desc = axString(elem, kAXDescriptionAttribute) ?? ""
     let val = axString(elem, kAXValueAttribute) ?? ""
     let actions = axActions(elem)
     let frame = axFrame(elem)
+    let enabled = axBool(elem, kAXEnabledAttribute) ?? true
+    let focused = axBool(elem, kAXFocusedAttribute) ?? false
 
-    let combined = "\(title) \(desc) \(val)".trimmingCharacters(in: .whitespacesAndNewlines)
-    let isInteractive = actions.contains("AXPress") || role == "AXButton" || role == "AXTextField" || role == "AXTextArea" || role == "AXMenuItem" || role == "AXCheckBox" || role == "AXPopUpButton" || role == "AXLink" || role == "AXTabGroup" || role == "AXRadioButton"
+    let ownText = [title, desc, val]
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+        .joined(separator: " ")
+
+    var compositeText = ownText
+    if ctx.aggregateChildren && containerRolesForAggregate.contains(role) && ownText.count < 80 {
+        var budget = 16
+        let sub = aggregateSubtreeText(elem, maxDepth: 2, budget: &budget)
+        if !sub.isEmpty {
+            let joinedSub = sub.joined(separator: " | ")
+            compositeText = ownText.isEmpty ? joinedSub : "\(ownText) :: \(joinedSub)"
+        }
+    }
+
+    let isInteractive = actions.contains("AXPress") || actions.contains("AXConfirm") || interactiveRoles.contains(role)
+    let segName = !title.isEmpty ? "\(shortRole(role))(\(String(title.prefix(20))))" : shortRole(role)
+    let curPath = ancestorPath.isEmpty ? segName : "\(ancestorPath)>\(segName)"
 
     let roleOk = (ctx.roleFilter == nil || ctx.roleFilter!.isEmpty) || role.lowercased() == ctx.roleFilter!.lowercased()
+    let interOk = !ctx.interactiveOnly || isInteractive
     let textOk: Bool
     if let f = ctx.filter, !f.isEmpty {
-        textOk = combined.lowercased().contains(f.lowercased()) || role.lowercased().contains(f.lowercased())
+        let fq = f.lowercased()
+        textOk = compositeText.lowercased().contains(fq) || role.lowercased().contains(fq) || curPath.lowercased().contains(fq)
     } else {
-        textOk = !combined.isEmpty || isInteractive
+        textOk = !compositeText.isEmpty || isInteractive
     }
 
-    if roleOk && textOk && (frame != nil || !combined.isEmpty) {
+    if roleOk && interOk && textOk && (frame != nil || !compositeText.isEmpty) {
+        let label = !title.isEmpty ? title : (!desc.isEmpty ? desc : String(compositeText.prefix(80)))
         var entry: [String: Any] = [
-            "depth": depth, "role": role, "title": title, "desc": desc,
-            "value": String(val.prefix(ctx.maxValLen)), "actions": actions
+            "depth": depth,
+            "role": role,
+            "title": title,
+            "desc": desc,
+            "value": String(val.prefix(ctx.maxValLen)),
+            "compositeText": String(compositeText.prefix(ctx.maxValLen)),
+            "path": curPath,
+            "interactive": isInteractive,
+            "enabled": enabled,
+            "focused": focused,
+            "actions": actions
         ]
         if let f = frame { entry["frame"] = f }
+        if ctx.assignRefs {
+            entry["ref"] = registerAXRef(elem, pid: ctx.pid, appName: ctx.appName, role: role, label: label, path: curPath)
+        }
         ctx.items.append(entry)
     }
+
     for child in axChildren(elem) {
-        collectAXNodes(child, depth: depth + 1, ctx: &ctx)
+        collectAXNodes(child, depth: depth + 1, ancestorPath: curPath, ctx: &ctx)
         if ctx.items.count >= ctx.maxItems { break }
     }
 }
 
-func findAXElement(_ elem: AXUIElement, match: String, roleFilter: String?, depth: Int, maxDepth: Int, visited: inout Int) -> AXUIElement? {
-    if depth > maxDepth || visited > 3000 { return nil }
+struct AXCandidate {
+    let elem: AXUIElement
+    let score: Double
+    let role: String
+    let title: String
+    let desc: String
+    let value: String
+    let compositeText: String
+    let path: String
+    let actions: [String]
+    let frame: [String: Double]?
+    let interactive: Bool
+}
+
+func scoreMatch(query: String, title: String, desc: String, val: String, composite: String, role: String, interactive: Bool, roleFilter: String?, pathHint: String?, path: String) -> Double {
+    let q = query.lowercased()
+    if let rf = roleFilter, !rf.isEmpty, role.lowercased() != rf.lowercased() { return 0 }
+
+    var score: Double = 0
+    let tl = title.lowercased()
+    let dl = desc.lowercased()
+    let vl = val.lowercased()
+    let cl = composite.lowercased()
+
+    if q.isEmpty {
+        score = (roleFilter != nil && !roleFilter!.isEmpty) ? 50.0 : 0.0
+    } else if tl == q || dl == q {
+        score = 100.0
+    } else if tl.hasPrefix(q) || dl.hasPrefix(q) {
+        score = 88.0
+    } else if tl.contains(q) || dl.contains(q) {
+        score = 78.0
+    } else if vl.contains(q) {
+        score = 68.0
+    } else if cl.contains(q) {
+        score = 62.0
+    } else {
+        return 0
+    }
+
+    if interactive { score += 12.0 }
+    if let ph = pathHint, !ph.isEmpty, path.lowercased().contains(ph.lowercased()) {
+        score += 15.0
+    }
+    return score
+}
+
+func collectAXCandidates(_ elem: AXUIElement, depth: Int, maxDepth: Int, ancestorPath: String, query: String, roleFilter: String?, pathHint: String?, visited: inout Int, out: inout [AXCandidate]) {
+    if depth > maxDepth || visited > 3500 { return }
     visited += 1
+
     let role = axString(elem, kAXRoleAttribute) ?? ""
     let title = axString(elem, kAXTitleAttribute) ?? ""
     let desc = axString(elem, kAXDescriptionAttribute) ?? ""
     let val = axString(elem, kAXValueAttribute) ?? ""
-    let q = match.lowercased()
-    let textMatch = q.isEmpty || title.lowercased().contains(q) || desc.lowercased().contains(q) || val.lowercased().contains(q)
-    let roleMatch = (roleFilter == nil || roleFilter!.isEmpty) || role.lowercased() == roleFilter!.lowercased()
-    if textMatch && roleMatch && (!q.isEmpty || (roleFilter != nil && !roleFilter!.isEmpty)) {
-        return elem
-    }
-    for child in axChildren(elem) {
-        if let found = findAXElement(child, match: match, roleFilter: roleFilter, depth: depth + 1, maxDepth: maxDepth, visited: &visited) {
-            return found
+    let actions = axActions(elem)
+    let isInteractive = actions.contains("AXPress") || actions.contains("AXConfirm") || interactiveRoles.contains(role)
+    let segName = !title.isEmpty ? "\(shortRole(role))(\(String(title.prefix(20))))" : shortRole(role)
+    let curPath = ancestorPath.isEmpty ? segName : "\(ancestorPath)>\(segName)"
+
+    let ownText = [title, desc, val].map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.joined(separator: " ")
+    var composite = ownText
+    if containerRolesForAggregate.contains(role) && ownText.count < 80 {
+        var budget = 14
+        let sub = aggregateSubtreeText(elem, maxDepth: 2, budget: &budget)
+        if !sub.isEmpty {
+            composite = ownText.isEmpty ? sub.joined(separator: " | ") : "\(ownText) :: \(sub.joined(separator: " | "))"
         }
     }
-    return nil
+
+    let sc = scoreMatch(query: query, title: title, desc: desc, val: val, composite: composite, role: role, interactive: isInteractive, roleFilter: roleFilter, pathHint: pathHint, path: curPath)
+    if sc > 0 {
+        out.append(AXCandidate(
+            elem: elem, score: sc, role: role, title: title, desc: desc,
+            value: String(val.prefix(160)), compositeText: String(composite.prefix(200)),
+            path: curPath, actions: actions, frame: axFrame(elem), interactive: isInteractive
+        ))
+    }
+
+    for ch in axChildren(elem) {
+        collectAXCandidates(ch, depth: depth + 1, maxDepth: maxDepth, ancestorPath: curPath, query: query, roleFilter: roleFilter, pathHint: pathHint, visited: &visited, out: &out)
+    }
 }
 
-// MARK: - Input Injection (CGEvent: Click / Drag / Scroll / Type / Hotkey)
+func snapshotElementState(_ elem: AXUIElement) -> [String: Any] {
+    return [
+        "value": String((axString(elem, kAXValueAttribute) ?? "").prefix(160)),
+        "title": axString(elem, kAXTitleAttribute) ?? "",
+        "focused": axBool(elem, kAXFocusedAttribute) ?? false,
+        "enabled": axBool(elem, kAXEnabledAttribute) ?? true,
+        "selected": axBool(elem, kAXSelectedAttribute) ?? false
+    ]
+}
+
+func performPressAndVerify(elem: AXUIElement, app: NSRunningApplication?, verify: Bool, restoreCursor: Bool) -> [String: Any] {
+    let before = verify ? snapshotElementState(elem) : [:]
+    let err = AXUIElementPerformAction(elem, kAXPressAction as CFString)
+    var method = "AXPress"
+    var extra: [String: Any] = [:]
+
+    if err != .success {
+        if let frame = axFrame(elem), let cx = frame["cx"], let cy = frame["cy"] {
+            app?.activate(options: [.activateAllWindows])
+            usleep(70_000)
+            performClick(x: cx, y: cy, button: "left", clicks: 1, modifiers: [], restoreCursor: restoreCursor)
+            method = "AXFrameClickFallback"
+            extra["cx"] = cx; extra["cy"] = cy
+        } else {
+            return ["ok": false, "error": "AXPress failed (code \(err.rawValue)) and no frame available"]
+        }
+    }
+
+    var res: [String: Any] = [
+        "ok": true,
+        "method": method,
+        "title": axString(elem, kAXTitleAttribute) ?? "",
+        "role": axString(elem, kAXRoleAttribute) ?? ""
+    ]
+    for (k, v) in extra { res[k] = v }
+
+    if verify {
+        usleep(80_000)
+        let after = snapshotElementState(elem)
+        let changed = (before["value"] as? String != after["value"] as? String)
+            || (before["focused"] as? Bool != after["focused"] as? Bool)
+            || (before["selected"] as? Bool != after["selected"] as? Bool)
+            || (before["title"] as? String != after["title"] as? String)
+        res["verification"] = ["before": before, "after": after, "stateChanged": changed]
+    }
+    return res
+}
+
+// MARK: - Input Injection (CGEvent)
 let keyMap: [String: CGKeyCode] = [
     "a": 0, "s": 1, "d": 2, "f": 3, "h": 4, "g": 5, "z": 6, "x": 7, "c": 8, "v": 9,
     "b": 11, "q": 12, "w": 13, "e": 14, "r": 15, "y": 16, "t": 17, "1": 18, "2": 19,
@@ -635,7 +853,6 @@ func performTypeText(_ text: String, pressEnter: Bool, forcePaste: Bool) {
         if pressEnter { usleep(20_000); sendKeyCode(36) }
         return
     }
-    // Unicode/Chinese safe paste with generous delay so target app consumes pasteboard before restore
     let pb = NSPasteboard.general
     let prev = pb.string(forType: .string)
     pb.clearContents()
@@ -643,14 +860,8 @@ func performTypeText(_ text: String, pressEnter: Bool, forcePaste: Bool) {
     usleep(30_000)
     sendKeyCode(9, flags: .maskCommand)
     usleep(150_000)
-    if pressEnter {
-        sendKeyCode(36)
-        usleep(40_000)
-    }
-    if let p = prev {
-        pb.clearContents()
-        pb.setString(p, forType: .string)
-    }
+    if pressEnter { sendKeyCode(36); usleep(40_000) }
+    if let p = prev { pb.clearContents(); pb.setString(p, forType: .string) }
 }
 
 func performHotkey(_ spec: String) -> Bool {
@@ -672,11 +883,16 @@ func performHotkey(_ spec: String) -> Bool {
     return true
 }
 
-// MARK: - Unified Command Handler (used by both Serve Worker & One-Shot CLI)
+// MARK: - Unified Command Handler
 func handleCommand(_ cmd: String, _ params: [String: Any]) -> [String: Any] {
     switch cmd {
     case "ping":
-        return ["ok": true, "pong": true, "visionWarmupDone": visionWarmupDone, "pid": ProcessInfo.processInfo.processIdentifier]
+        return [
+            "ok": true, "pong": true, "version": "3.0.0",
+            "visionWarmupDone": visionWarmupDone,
+            "cachedRefs": axRefCache.count,
+            "pid": ProcessInfo.processInfo.processIdentifier
+        ]
 
     case "permissions":
         return [
@@ -685,6 +901,17 @@ func handleCommand(_ cmd: String, _ params: [String: Any]) -> [String: Any] {
             "screenRecording": CGPreflightScreenCaptureAccess(),
             "visionWarmupDone": visionWarmupDone
         ]
+
+    case "frontmost":
+        if let app = NSWorkspace.shared.frontmostApplication {
+            return [
+                "ok": true,
+                "name": app.localizedName ?? "",
+                "bundleId": app.bundleIdentifier ?? "",
+                "pid": app.processIdentifier
+            ]
+        }
+        return ["ok": false, "error": "No frontmost application"]
 
     case "list-apps":
         let apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy == .regular }
@@ -719,8 +946,13 @@ func handleCommand(_ cmd: String, _ params: [String: Any]) -> [String: Any] {
             hasSdef = files.contains(where: { $0.hasSuffix(".sdef") })
         }
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
-        var ctx = AXCollectContext(maxItems: 50, maxDepth: 5, maxValLen: 120, filter: nil, roleFilter: nil)
-        collectAXNodes(axApp, depth: 0, ctx: &ctx)
+        var ctx = AXCollectContext(
+            pid: app.processIdentifier, appName: app.localizedName ?? "",
+            maxItems: 50, maxDepth: 5, maxValLen: 120,
+            interactiveOnly: false, aggregateChildren: false,
+            filter: nil, roleFilter: nil, assignRefs: false
+        )
+        collectAXNodes(axApp, depth: 0, ancestorPath: "", ctx: &ctx)
         let wins = getWindowsForPID(app.processIdentifier)
         return [
             "ok": true,
@@ -741,57 +973,157 @@ func handleCommand(_ cmd: String, _ params: [String: Any]) -> [String: Any] {
         guard let q = params["app"] as? String, !q.isEmpty else { return ["ok": false, "error": "Missing app"] }
         guard let app = findRunningApp(query: q) else { return ["ok": false, "error": "App not found: \(q)"] }
         let depth = params["depth"] as? Int ?? 6
-        let maxItems = params["max"] as? Int ?? 120
-        let maxValLen = min(4000, max(60, params["maxValLen"] as? Int ?? 120))
-        let filter = params["filter"] as? String
-        let role = params["role"] as? String
+        let maxItems = params["max"] as? Int ?? 150
+        let maxValLen = min(4000, max(60, params["maxValLen"] as? Int ?? 160))
+        let interactiveOnly = params["interactiveOnly"] as? Bool ?? false
+        let aggregate = params["aggregate"] as? Bool ?? true
+        let assignRefs = params["assignRefs"] as? Bool ?? true
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
-        var ctx = AXCollectContext(maxItems: maxItems, maxDepth: depth, maxValLen: maxValLen, filter: filter, roleFilter: role)
-        collectAXNodes(axApp, depth: 0, ctx: &ctx)
-        return ["ok": true, "name": app.localizedName ?? "", "pid": app.processIdentifier, "count": ctx.items.count, "items": ctx.items]
+        var ctx = AXCollectContext(
+            pid: app.processIdentifier, appName: app.localizedName ?? "",
+            maxItems: maxItems, maxDepth: depth, maxValLen: maxValLen,
+            interactiveOnly: interactiveOnly, aggregateChildren: aggregate,
+            filter: params["filter"] as? String, roleFilter: params["role"] as? String,
+            assignRefs: assignRefs
+        )
+        collectAXNodes(axApp, depth: 0, ancestorPath: "", ctx: &ctx)
+        return [
+            "ok": true,
+            "name": app.localizedName ?? "",
+            "pid": app.processIdentifier,
+            "count": ctx.items.count,
+            "totalVisited": ctx.totalVisited,
+            "items": ctx.items
+        ]
+
+    case "ax-find":
+        guard let q = params["app"] as? String, !q.isEmpty else { return ["ok": false, "error": "Missing app"] }
+        guard let app = findRunningApp(query: q) else { return ["ok": false, "error": "App not found: \(q)"] }
+        let match = params["match"] as? String ?? ""
+        let role = params["role"] as? String
+        let pathHint = params["pathHint"] as? String
+        let topK = min(20, max(1, params["topK"] as? Int ?? 5))
+        let axApp = AXUIElementCreateApplication(app.processIdentifier)
+        var visited = 0
+        var cands: [AXCandidate] = []
+        collectAXCandidates(axApp, depth: 0, maxDepth: params["depth"] as? Int ?? 8, ancestorPath: "", query: match, roleFilter: role, pathHint: pathHint, visited: &visited, out: &cands)
+        cands.sort { $0.score > $1.score }
+        let top = Array(cands.prefix(topK))
+        let serialized: [[String: Any]] = top.map { c in
+            let label = !c.title.isEmpty ? c.title : (!c.desc.isEmpty ? c.desc : String(c.compositeText.prefix(80)))
+            let ref = registerAXRef(c.elem, pid: app.processIdentifier, appName: app.localizedName ?? "", role: c.role, label: label, path: c.path)
+            var d: [String: Any] = [
+                "ref": ref, "score": c.score, "role": c.role, "title": c.title,
+                "desc": c.desc, "value": c.value, "compositeText": c.compositeText,
+                "path": c.path, "interactive": c.interactive, "actions": c.actions
+            ]
+            if let f = c.frame { d["frame"] = f }
+            return d
+        }
+        return [
+            "ok": !serialized.isEmpty,
+            "app": app.localizedName ?? "",
+            "totalMatched": cands.count,
+            "ambiguous": cands.count >= 2 && (cands[0].score - cands[1].score) < 5.0,
+            "candidates": serialized
+        ]
+
+    case "ax-act-ref":
+        guard let ref = params["ref"] as? String, let cached = axRefCache[ref] else {
+            return ["ok": false, "error": "Unknown or expired ref '\(params["ref"] ?? "")'. Run app_inspect(mode='ax') or ax_find first."]
+        }
+        let op = (params["op"] as? String ?? "press").lowercased()
+        let verify = params["verify"] as? Bool ?? true
+        let restoreCursor = params["restoreCursor"] as? Bool ?? false
+        let app = NSRunningApplication(processIdentifier: cached.pid)
+
+        if op == "press" {
+            var res = performPressAndVerify(elem: cached.element, app: app, verify: verify, restoreCursor: restoreCursor)
+            res["ref"] = ref
+            res["path"] = cached.path
+            return res
+        } else if op == "set_value" {
+            let text = params["text"] as? String ?? ""
+            let before = verify ? snapshotElementState(cached.element) : [:]
+            let err = AXUIElementSetAttributeValue(cached.element, kAXValueAttribute as CFString, text as CFTypeRef)
+            if err == .success {
+                var res: [String: Any] = ["ok": true, "method": "AXSetValueByRef", "ref": ref, "length": text.count]
+                if verify {
+                    usleep(60_000)
+                    let after = snapshotElementState(cached.element)
+                    res["verification"] = ["before": before, "after": after, "verified": (after["value"] as? String ?? "").contains(String(text.prefix(20)))]
+                }
+                return res
+            }
+            return ["ok": false, "error": "AXSetValue failed on \(ref) (code \(err.rawValue))"]
+        }
+        return ["ok": false, "error": "Unknown op: \(op)"]
 
     case "ax-press":
         guard let q = params["app"] as? String, let match = params["match"] as? String else {
             return ["ok": false, "error": "Missing app or match"]
         }
-        let role = params["role"] as? String
         guard let app = findRunningApp(query: q) else { return ["ok": false, "error": "App not found: \(q)"] }
+        let role = params["role"] as? String
+        let pathHint = params["pathHint"] as? String
+        let allowAmbiguous = params["allowAmbiguous"] as? Bool ?? true
+        let verify = params["verify"] as? Bool ?? true
+        let restoreCursor = params["restoreCursor"] as? Bool ?? false
+
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         var visited = 0
-        guard let elem = findAXElement(axApp, match: match, roleFilter: role, depth: 0, maxDepth: 8, visited: &visited) else {
-            return ["ok": false, "error": "AX element matching '\(match)' not found"]
+        var cands: [AXCandidate] = []
+        collectAXCandidates(axApp, depth: 0, maxDepth: 8, ancestorPath: "", query: match, roleFilter: role, pathHint: pathHint, visited: &visited, out: &cands)
+        cands.sort { $0.score > $1.score }
+        guard let best = cands.first else {
+            return ["ok": false, "error": "AX element matching '\(match)' not found (searched \(visited) nodes including composite subtrees)"]
         }
-        let err = AXUIElementPerformAction(elem, kAXPressAction as CFString)
-        if err == .success {
-            return ["ok": true, "method": "AXPress", "title": axString(elem, kAXTitleAttribute) ?? "", "role": axString(elem, kAXRoleAttribute) ?? ""]
-        } else if let frame = axFrame(elem), let cx = frame["cx"], let cy = frame["cy"] {
-            app.activate(options: [.activateAllWindows])
-            usleep(80_000)
-            performClick(x: cx, y: cy, button: "left", clicks: 1, modifiers: [])
-            return ["ok": true, "method": "AXFrameClickFallback", "cx": cx, "cy": cy]
+        let isAmbiguous = cands.count >= 2 && (cands[0].score - cands[1].score) < 5.0
+        if isAmbiguous && !allowAmbiguous {
+            let preview: [[String: Any]] = cands.prefix(5).map { c in
+                let label = !c.title.isEmpty ? c.title : (!c.desc.isEmpty ? c.desc : String(c.compositeText.prefix(60)))
+                let ref = registerAXRef(c.elem, pid: app.processIdentifier, appName: app.localizedName ?? "", role: c.role, label: label, path: c.path)
+                return ["ref": ref, "score": c.score, "role": c.role, "text": label, "path": c.path]
+            }
+            return ["ok": false, "ambiguous": true, "error": "Multiple equally-ranked AX matches; pick one ref and call click_ref", "candidates": preview]
         }
-        return ["ok": false, "error": "AXPress failed (\(err.rawValue)) and no frame"]
+        var res = performPressAndVerify(elem: best.elem, app: app, verify: verify, restoreCursor: restoreCursor)
+        res["score"] = best.score
+        res["path"] = best.path
+        res["totalCandidates"] = cands.count
+        return res
 
     case "ax-set-value":
         guard let q = params["app"] as? String, let text = params["text"] as? String else {
             return ["ok": false, "error": "Missing app or text"]
         }
+        guard let app = findRunningApp(query: q) else { return ["ok": false, "error": "App not found: \(q)"] }
         let match = params["match"] as? String ?? ""
         let role = params["role"] as? String ?? "AXTextField"
-        guard let app = findRunningApp(query: q) else { return ["ok": false, "error": "App not found: \(q)"] }
+        let verify = params["verify"] as? Bool ?? true
         let axApp = AXUIElementCreateApplication(app.processIdentifier)
         var visited = 0
-        guard let elem = findAXElement(axApp, match: match, roleFilter: role, depth: 0, maxDepth: 8, visited: &visited) else {
+        var cands: [AXCandidate] = []
+        collectAXCandidates(axApp, depth: 0, maxDepth: 8, ancestorPath: "", query: match, roleFilter: role, pathHint: params["pathHint"] as? String, visited: &visited, out: &cands)
+        cands.sort { $0.score > $1.score }
+        guard let best = cands.first else {
             return ["ok": false, "error": "AX text input not found (match='\(match)', role='\(role)')"]
         }
-        let err = AXUIElementSetAttributeValue(elem, kAXValueAttribute as CFString, text as CFTypeRef)
+        let before = verify ? snapshotElementState(best.elem) : [:]
+        let err = AXUIElementSetAttributeValue(best.elem, kAXValueAttribute as CFString, text as CFTypeRef)
         if err == .success {
-            return ["ok": true, "method": "AXSetValue", "length": text.count]
+            var res: [String: Any] = ["ok": true, "method": "AXSetValue", "length": text.count, "path": best.path]
+            if verify {
+                usleep(60_000)
+                let after = snapshotElementState(best.elem)
+                res["verification"] = ["before": before, "after": after, "verified": (after["value"] as? String ?? "").contains(String(text.prefix(20)))]
+            }
+            return res
         }
-        if let frame = axFrame(elem), let cx = frame["cx"], let cy = frame["cy"] {
+        if let frame = best.frame, let cx = frame["cx"], let cy = frame["cy"] {
             app.activate(options: [.activateAllWindows])
-            usleep(80_000)
-            performClick(x: cx, y: cy, button: "left", clicks: 1, modifiers: [])
+            usleep(70_000)
+            performClick(x: cx, y: cy, button: "left", clicks: 1, modifiers: [], restoreCursor: false)
             usleep(40_000)
             performTypeText(text, pressEnter: params["enter"] as? Bool ?? false, forcePaste: false)
             return ["ok": true, "method": "AXClickTypeFallback", "cx": cx, "cy": cy]
@@ -826,61 +1158,12 @@ func handleCommand(_ cmd: String, _ params: [String: Any]) -> [String: Any] {
         guard let tpl = params["templatePath"] as? String, !tpl.isEmpty else {
             return ["ok": false, "error": "Missing templatePath"]
         }
-        let threshold = params["threshold"] as? Double ?? 0.85
         return performFindImage(
             appQuery: params["app"] as? String,
             windowTitle: params["windowTitle"] as? String,
             templatePath: tpl,
-            threshold: threshold
+            threshold: params["threshold"] as? Double ?? 0.85
         )
-
-    case "wait-for":
-        let match = params["match"] as? String ?? ""
-        guard !match.isEmpty else { return ["ok": false, "error": "Missing match"] }
-        let appQuery = params["app"] as? String
-        let mode = (params["mode"] as? String ?? "auto").lowercased()
-        let condition = (params["condition"] as? String ?? "appear").lowercased()
-        let timeoutMs = params["timeoutMs"] as? Int ?? 5000
-        let intervalMs = max(80, params["intervalMs"] as? Int ?? 200)
-        let deadline = CFAbsoluteTimeGetCurrent() + Double(timeoutMs) / 1000.0
-        let tStart = CFAbsoluteTimeGetCurrent()
-        var polls = 0
-
-        while true {
-            polls += 1
-            var foundItem: [String: Any]? = nil
-            var foundLayer = ""
-
-            if (mode == "auto" || mode == "ax"), let q = appQuery, !q.isEmpty, let app = findRunningApp(query: q) {
-                let axApp = AXUIElementCreateApplication(app.processIdentifier)
-                var visited = 0
-                if let elem = findAXElement(axApp, match: match, roleFilter: nil, depth: 0, maxDepth: 7, visited: &visited) {
-                    var info: [String: Any] = ["title": axString(elem, kAXTitleAttribute) ?? "", "role": axString(elem, kAXRoleAttribute) ?? ""]
-                    if let f = axFrame(elem) { info["cx"] = f["cx"]; info["cy"] = f["cy"]; info["frame"] = f }
-                    foundItem = info
-                    foundLayer = "L2_AX"
-                }
-            }
-            if foundItem == nil && (mode == "auto" || mode == "ocr") {
-                let ocr = performOCR(appQuery: appQuery, windowTitle: params["windowTitle"] as? String, langSpec: "zh-Hans,en-US", levelStr: "accurate", filterStr: match, savePath: nil)
-                if let items = ocr["items"] as? [[String: Any]], let first = items.first {
-                    foundItem = first
-                    foundLayer = "L3_NPU_OCR"
-                }
-            }
-
-            let elapsedMs = round((CFAbsoluteTimeGetCurrent() - tStart) * 10000) / 10
-            if condition == "appear", let hit = foundItem {
-                return ["ok": true, "condition": "appear", "layer": foundLayer, "polls": polls, "elapsedMs": elapsedMs, "matched": hit]
-            }
-            if condition == "disappear" && foundItem == nil {
-                return ["ok": true, "condition": "disappear", "polls": polls, "elapsedMs": elapsedMs]
-            }
-            if CFAbsoluteTimeGetCurrent() >= deadline {
-                return ["ok": false, "error": "Timeout waiting for '\(match)' to \(condition)", "polls": polls, "elapsedMs": elapsedMs]
-            }
-            usleep(UInt32(intervalMs * 1000))
-        }
 
     case "click":
         guard let x = params["x"] as? Double, let y = params["y"] as? Double else {
@@ -924,7 +1207,7 @@ func handleCommand(_ cmd: String, _ params: [String: Any]) -> [String: Any] {
     }
 }
 
-// MARK: - Main Entrypoint: Serve Mode (Persistent NDJSON Worker) or One-Shot CLI
+// MARK: - Main Entrypoint: Persistent NDJSON Worker or One-Shot CLI
 let args = Array(CommandLine.arguments.dropFirst())
 guard let firstCmd = args.first else {
     emitLine(["ok": false, "error": "Usage: gyzh-mac-core serve | <cmd> [--json '{...}']"])
@@ -933,7 +1216,7 @@ guard let firstCmd = args.first else {
 
 if firstCmd == "serve" {
     warmupVisionAsync()
-    emitLine(["ok": true, "ready": true, "version": "2.0.0", "pid": ProcessInfo.processInfo.processIdentifier])
+    emitLine(["ok": true, "ready": true, "version": "3.0.0", "pid": ProcessInfo.processInfo.processIdentifier])
     while let line = readLine() {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { continue }
@@ -957,14 +1240,12 @@ if firstCmd == "serve" {
     }
     exit(0)
 } else {
-    // One-shot compatibility mode: gyzh-mac-core <cmd> [--json '{"app":"..."}']
     var params: [String: Any] = [:]
     if let jIdx = args.firstIndex(of: "--json"), jIdx + 1 < args.count,
        let data = args[jIdx + 1].data(using: .utf8),
        let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
         params = parsed
     } else {
-        // Basic flag parsing fallback
         var i = 1
         while i < args.count {
             let a = args[i]
@@ -974,8 +1255,10 @@ if firstCmd == "serve" {
                     let v = args[i + 1]
                     if let d = Double(v), ["x", "y", "x1", "y1", "x2", "y2", "threshold"].contains(k) {
                         params[k] = d
-                    } else if let n = Int(v), ["depth", "max", "maxValLen", "clicks", "dy", "dx", "steps", "durationMs", "timeoutMs", "intervalMs"].contains(k) {
+                    } else if let n = Int(v), ["depth", "max", "maxValLen", "topK", "clicks", "dy", "dx", "steps", "durationMs"].contains(k) {
                         params[k] = n
+                    } else if ["true", "false"].contains(v.lowercased()) {
+                        params[k] = (v.lowercased() == "true")
                     } else {
                         params[k] = v
                     }

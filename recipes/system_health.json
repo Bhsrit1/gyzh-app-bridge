@@ -1,0 +1,24 @@
+{
+  "id": "system_health",
+  "app": "",
+  "description": "Read-only system health check (battery + volume + frontmost app) via declarative DSL.",
+  "params": {},
+  "restore_focus": false,
+  "stop_on_error": true,
+  "steps": [
+    {
+      "action": "adapter",
+      "adapter": "macos_system",
+      "adapter_action": "battery"
+    },
+    {
+      "action": "adapter",
+      "adapter": "macos_system",
+      "adapter_action": "volume_get"
+    },
+    {
+      "action": "applescript",
+      "script": "tell application \"System Events\" to get name of first process whose frontmost is true"
+    }
+  ]
+}

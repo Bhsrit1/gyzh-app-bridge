@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile native Swift core
+        run: |
+          chmod +x build.sh
+          ./build.sh
+
+      - name: Python syntax check
+        run: |
+          python3 -m py_compile src/*.py adapters/*.py tests/*.py
+
+      - name: Run headless unit tests
+        run: |
+          python3 -m unittest discover -s tests -p "test_*.py" -v

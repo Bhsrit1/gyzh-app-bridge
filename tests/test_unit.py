@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Comprehensive Headless Unit & Security Regression Suite for gyzh-app-bridge v3.2.0.
+Comprehensive Headless Unit & Security Regression Suite for gyzh-app-bridge v3.3.0.
 CI-safe (zero GUI/TCC dependencies). Covers 25+ assertions across:
   - Security bypass & prompt-injection regressions (bundle id, untargeted writes, AppleScript body, recipe tampering, rate limiting, circuit breaker)
   - InputLease concurrency serialization (8 concurrent writers -> 0 interleaving)
@@ -12,6 +12,7 @@ CI-safe (zero GUI/TCC dependencies). Covers 25+ assertions across:
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -62,14 +63,17 @@ class TestSecurityRegression(unittest.TestCase):
         ok, _ = pe.check_tool("app_act", {"action": "click_ref", "ref": "@g1e5"})
         self.assertTrue(ok)
 
-    def test_06_applescript_body_scan_blocks_protected_apps(self):
+    def test_06_applescript_and_cdp_eval_disabled_by_default(self):
         pe = policy.PolicyEngine()
-        ok1, err1 = pe.check_tool("app_applescript", {"script": 'tell application "1Password" to activate'})
-        ok2, err2 = pe.check_tool("app_applescript", {"script": 'tell application id "com.apple.keychainaccess" to quit'})
+        ok1, err1 = pe.check_tool("app_applescript", {"script": 'return 1'})
+        ok2, err2 = pe.check_tool("app_cdp_eval", {"port": 9222, "expression": "1+1"})
         self.assertFalse(ok1)
         self.assertFalse(ok2)
-        self.assertIn("protected", err1)
-        self.assertIn("protected", err2)
+        self.assertIn("disabled by default", err1)
+        self.assertIn("disabled by default", err2)
+        pe_on = policy.PolicyEngine(config_override={"allow_applescript": True, "allow_cdp_eval": True})
+        self.assertTrue(pe_on.check_tool("app_applescript", {"script": "return 1"})[0])
+        self.assertTrue(pe_on.check_tool("app_cdp_eval", {"port": 9222, "expression": "1+1"})[0])
 
     def test_07_strict_mode_allowlist_by_name_and_bundle(self):
         pe = policy.PolicyEngine(config_override={
@@ -251,7 +255,8 @@ class TestAuditCompactAndAssertions(unittest.TestCase):
             all_rows = al.tail(10)
             self.assertEqual(len(all_rows), 2)
             self.assertEqual(all_rows[0]["params"]["password"], "[REDACTED]")
-            self.assertNotIn("sk-1234567890abcdef", all_rows[0]["params"]["text"])
+            self.assertEqual(all_rows[0]["params"]["text"]["redacted"], "digest_only")
+            self.assertNotIn("sk-1234567890abcdef", json.dumps(all_rows[0]))
             denied = al.tail(10, only_denied=True)
             self.assertEqual(len(denied), 1)
             self.assertEqual(denied[0]["app"], "1Password")
@@ -300,6 +305,193 @@ class TestAuditCompactAndAssertions(unittest.TestCase):
         self.assertGreaterEqual(len(items), 2)
         for it in items:
             self.assertTrue(it.get("sha256_valid"), f"Built-in recipe {it['id']} failed SHA-256 verification")
+
+
+class TestV330RedTeamHardening(unittest.TestCase):
+    def test_23_malformed_policy_json_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            pf = os.path.join(td, "policy.json")
+            with open(pf, "w", encoding="utf-8") as f:
+                f.write("{invalid json!!!")
+            pe = policy.PolicyEngine(policy_path=pf)
+            cfg = pe.load()
+            self.assertEqual(cfg["mode"], "fail_closed")
+            self.assertIsNotNone(cfg["_policy_error"])
+            self.assertTrue(pe.export_for_worker()["failClosed"])
+            ok_w, err_w = pe.check_tool("app_act", {"action": "click_xy", "app": "Finder", "x": 10, "y": 10})
+            self.assertFalse(ok_w)
+            self.assertIn("Fail-closed", err_w)
+            # Read-only status still allowed so caller can inspect policy_error
+            ok_r, _ = pe.check_tool("app_status", {})
+            self.assertTrue(ok_r)
+
+    def test_24_audit_digests_sensitive_payloads_without_plaintext(self):
+        with tempfile.TemporaryDirectory() as td:
+            af = os.path.join(td, "audit.jsonl")
+            al = audit.AuditLog(af)
+            secret_msg = "my-private-bank-otp-998877"
+            al.record("app_act", {"app": "Demo", "text": secret_msg, "script": "do shell script \"whoami\""}, "allow", True, 5.0)
+            with open(af, "r", encoding="utf-8") as f:
+                raw_file = f.read()
+            self.assertNotIn(secret_msg, raw_file)
+            self.assertNotIn("whoami", raw_file)
+            row = al.tail(1)[0]
+            self.assertEqual(row["params"]["text"]["len"], len(secret_msg))
+            self.assertEqual(len(row["params"]["text"]["sha256"]), 12)
+            self.assertEqual(row["params"]["script"]["redacted"], "digest_only")
+
+    def test_25_worker_never_retries_timed_out_write_command(self):
+        fake_script = """#!/usr/bin/env python3
+import json, os, sys, time
+counter_file = os.environ["COUNTER_FILE"]
+print(json.dumps({"ok": True, "ready": True, "version": "fake"}), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    cmd = req.get("cmd")
+    if cmd == "shutdown":
+        print(json.dumps({"id": req["id"], "ok": True}), flush=True)
+        break
+    with open(counter_file, "a", encoding="utf-8") as f:
+        f.write(cmd + "\\n")
+    if cmd in ("click", "ping"):
+        time.sleep(0.35)
+    print(json.dumps({"id": req["id"], "ok": True}), flush=True)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            bin_path = os.path.join(td, "fake_slow.py")
+            counter_file = os.path.join(td, "counts.txt")
+            with open(bin_path, "w", encoding="utf-8") as f:
+                f.write(fake_script)
+            os.chmod(bin_path, os.stat(bin_path).st_mode | stat.S_IEXEC)
+            old_env = os.environ.get("COUNTER_FILE")
+            os.environ["COUNTER_FILE"] = counter_file
+            w = worker_mod.CoreWorker(core_bin=bin_path)
+            try:
+                r_click = w.call("click", {"x": 10, "y": 10}, timeout=0.1)
+                self.assertFalse(r_click["ok"])
+                self.assertEqual(r_click.get("code"), "UNKNOWN_OUTCOME")
+                r_ping = w.call("ping", {}, timeout=0.1)
+                self.assertFalse(r_ping["ok"])
+            finally:
+                w.stop()
+                if old_env is None:
+                    os.environ.pop("COUNTER_FILE", None)
+                else:
+                    os.environ["COUNTER_FILE"] = old_env
+            with open(counter_file, "r", encoding="utf-8") as f:
+                lines = [ln.strip() for ln in f.read().splitlines() if ln.strip()]
+            self.assertEqual(lines.count("click"), 1, f"Non-idempotent click must NEVER be retried, saw {lines}")
+            self.assertEqual(lines.count("ping"), 2, f"Idempotent ping should retry once, saw {lines}")
+
+    def test_26_worker_pending_isolated_across_generations(self):
+        import queue as q_mod
+        w = worker_mod.CoreWorker(core_bin="/nonexistent")
+        q_old = q_mod.Queue(maxsize=1)
+        q_new = q_mod.Queue(maxsize=1)
+        with w._pending_lock:
+            w._pending[(1, 100)] = q_old
+            w._pending[(2, 101)] = q_new
+
+        class _DummyProc:
+            stdout = iter([])
+
+        w._stdout_reader(_DummyProc(), gen=1)
+        # Old gen waiter gets EOF; new gen waiter remains intact!
+        self.assertTrue(q_old.get_nowait().get("_eof"))
+        self.assertTrue(q_new.empty())
+        with w._pending_lock:
+            self.assertIn((2, 101), w._pending)
+            self.assertNotIn((1, 100), w._pending)
+
+    def test_27_recipe_allowlist_and_script_switches_enforce_and_logic(self):
+        with tempfile.TemporaryDirectory() as td:
+            rec = {
+                "id": "as_flow",
+                "app": "Finder",
+                "steps": [{"action": "applescript", "script": "return 1"}],
+            }
+            full_pol = {**policy.DEFAULT_POLICY, "allow_trusted_recipe_steps": True, "allow_applescript": True}
+            saved = recipe_mod.save_recipe(td, rec, policy_cfg=full_pol, is_readonly_adapter_fn=policy.is_readonly_adapter_action)
+            self.assertTrue(saved["ok"])
+            sha = saved["sha256"]
+
+            # Even if sha256 is in recipe_sha256_allowlist AND allow_trusted_recipe_steps=True,
+            # allow_applescript=False MUST still reject (AND gate)!
+            pol_no_as = {
+                **policy.DEFAULT_POLICY,
+                "allow_trusted_recipe_steps": True,
+                "allow_applescript": False,
+                "recipe_sha256_allowlist": [sha],
+            }
+            loaded, err = recipe_mod.load_recipe(td, "as_flow", policy_cfg=pol_no_as, is_readonly_adapter_fn=policy.is_readonly_adapter_action)
+            self.assertIsNone(loaded)
+            self.assertIn("allow_applescript=true", err)
+
+            # Wrong allowlist hash rejected even when switches are True
+            pol_bad_hash = {**full_pol, "recipe_sha256_allowlist": ["0" * 64]}
+            loaded2, err2 = recipe_mod.load_recipe(td, "as_flow", policy_cfg=pol_bad_hash, is_readonly_adapter_fn=policy.is_readonly_adapter_action)
+            self.assertIsNone(loaded2)
+            self.assertIn("recipe_sha256_allowlist", err2)
+
+            # Matching hash + BOTH switches True succeeds
+            pol_ok = {**full_pol, "recipe_sha256_allowlist": [sha]}
+            loaded3, err3 = recipe_mod.load_recipe(td, "as_flow", policy_cfg=pol_ok, is_readonly_adapter_fn=policy.is_readonly_adapter_action)
+            self.assertIsNone(err3)
+            self.assertIsNotNone(loaded3)
+
+    def test_28_adapter_sha256_allowlist_blocks_tampered_or_unregistered_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            fp = os.path.join(td, "demo.py")
+            with open(fp, "w", encoding="utf-8") as f:
+                f.write("ADAPTER_META = {'id': 'demo'}\n")
+            sha = policy.compute_file_sha256(fp)
+            pe = policy.PolicyEngine(config_override={
+                "enforce_adapter_allowlist": True,
+                "adapter_sha256_allowlist": {"demo": sha},
+            })
+            self.assertTrue(pe.check_adapter_integrity("demo", fp)[0])
+            self.assertFalse(pe.check_adapter_integrity("unlisted", fp)[0])
+            # Tamper with file
+            with open(fp, "a", encoding="utf-8") as f:
+                f.write("# tampered\n")
+            ok_t, err_t = pe.check_adapter_integrity("demo", fp)
+            self.assertFalse(ok_t)
+            self.assertIn("SHA-256 mismatch", err_t)
+
+    def test_29_input_lease_renew_extends_ttl(self):
+        mgr = lease_mod.InputLeaseManager(default_wait_sec=0.05)
+        ls = mgr.acquire(owner="long_batch", wait_sec=0.1, ttl_sec=0.18)
+        try:
+            time.sleep(0.10)
+            self.assertTrue(mgr.renew(ls["lease_id"]))
+            time.sleep(0.10)  # Total 0.20s > original 0.18s TTL, still held thanks to renew
+            with self.assertRaises(lease_mod.InputLeaseError):
+                mgr.acquire(owner="intruder", wait_sec=0.03)
+        finally:
+            mgr.release(ls["lease_id"])
+
+    def test_30_input_lease_cross_process_flock(self):
+        with tempfile.TemporaryDirectory() as td:
+            lock_file = os.path.join(td, "input.lease.lock")
+            holder_code = (
+                "import fcntl, os, sys, time; "
+                f"fd = os.open({lock_file!r}, os.O_CREAT | os.O_RDWR, 0o600); "
+                "fcntl.flock(fd, fcntl.LOCK_EX); "
+                "print('LOCKED', flush=True); "
+                "time.sleep(0.4); "
+                "fcntl.flock(fd, fcntl.LOCK_UN); os.close(fd)"
+            )
+            proc = subprocess.Popen([sys.executable, "-c", holder_code], stdout=subprocess.PIPE, text=True)
+            try:
+                self.assertEqual(proc.stdout.readline().strip(), "LOCKED")
+                mgr = lease_mod.InputLeaseManager(default_wait_sec=0.08, lock_path=lock_file)
+                with self.assertRaises(lease_mod.InputLeaseError) as ctx:
+                    mgr.acquire(owner="peer", wait_sec=0.08)
+                self.assertIn("cross-process", str(ctx.exception))
+            finally:
+                proc.wait(timeout=3.0)
+                if proc.stdout:
+                    proc.stdout.close()
 
 
 if __name__ == "__main__":

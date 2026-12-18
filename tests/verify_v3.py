@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-gyzh-app-bridge v3.2.0 Live macOS 14-Point Verification & Benchmark Suite.
+gyzh-app-bridge v3.3.0 Live macOS 15-Point Verification & Benchmark Suite.
 Verifies:
   1.  MCP protocol version negotiation (2025-06-18), ping, instructions & 17 tools
   2.  Status + displays + p50/p95 diagnostics + active lease + SHA-256 verified recipes
@@ -137,21 +137,21 @@ def main():
         print(f"[3/14] Security Gates | keychain={b1.get('policy_denied')} untargeted={b2.get('policy_denied')} script={b3.get('policy_denied')} compile={b4.get('policy_denied')} | all_isError={e1 and e2 and e3 and e4}")
         assert all(x.get("policy_denied") for x in (b1, b2, b3, b4)) and all((e1, e2, e3, e4))
 
-        # 4. L1 Adapter + AppleScript
+        # 4. L1 Adapter + Script default-off gate
         bat, d_bat, _ = cli.call_tool("app_adapter_call", {"adapter": "macos_system", "action": "battery"})
-        as_res, d_as, _ = cli.call_tool("app_applescript", {"script": "return 40 + 2"})
-        print(f"[4/14] L1 battery ok={bat['ok']} ({d_bat:.1f}ms) | AppleScript={as_res.get('stdout')} ({d_as:.1f}ms)")
-        assert bat["ok"] and as_res["ok"]
+        as_res, d_as, as_err = cli.call_tool("app_applescript", {"script": "return 40 + 2"})
+        print(f"[4/15] L1 battery ok={bat['ok']} ({d_bat:.1f}ms) | AppleScript default_denied={as_res.get('policy_denied')} ({d_as:.1f}ms)")
+        assert bat["ok"] and as_res.get("policy_denied") and as_err
 
-        # 5. L1 CDP WebSocket
+        # 5. L1 CDP Probe + CDP Eval default-off gate
         cdp_p, d_cp, _ = cli.call_tool("app_cdp_probe")
         eps = cdp_p.get("endpoints", [])
         if eps:
-            ev, d_ev, _ = cli.call_tool("app_cdp_eval", {"port": eps[0]["port"], "expression": "JSON.stringify({sum:42})"})
-            print(f"[5/14] L1 CDP WebSocket port={eps[0]['port']} ok={ev['ok']} ({d_ev:.1f}ms)")
-            assert ev["ok"]
+            ev, d_ev, ev_err = cli.call_tool("app_cdp_eval", {"port": eps[0]["port"], "expression": "JSON.stringify({sum:42})"})
+            print(f"[5/15] L1 CDP Probe endpoints={len(eps)} | CDP eval default_denied={ev.get('policy_denied')} ({d_ev:.1f}ms)")
+            assert ev.get("policy_denied") and ev_err
         else:
-            print(f"[5/14] L1 CDP Probe ok=True | no active CDP ports ({d_cp:.1f}ms)")
+            print(f"[5/15] L1 CDP Probe ok=True | no active CDP ports ({d_cp:.1f}ms)")
 
         # 6. L2 Deep AX Find (@gNeM epoch refs + locators)
         if perms["accessibility"] and target_app:
@@ -229,10 +229,15 @@ def main():
         time.sleep(0.1)
         st2, dt_rec, _ = cli.call_tool("app_status")
         worker_pid_2 = st2["worker"]["pid"]
-        print(f"[14/14] Audit denied_entries={aud.get('count')} | Crash Auto-Recovery {worker_pid_1} -> {worker_pid_2} ({dt_rec:.1f}ms) | p50={st2['diagnostics'].get('p50Ms')}ms")
+        print(f"[14/15] Audit denied_entries={aud.get('count')} | Crash Auto-Recovery {worker_pid_1} -> {worker_pid_2} ({dt_rec:.1f}ms) | p50={st2['diagnostics'].get('p50Ms')}ms")
         assert aud["ok"] and aud.get("count", 0) >= 4 and st2["ok"] and worker_pid_2 != worker_pid_1
 
-        print("\nALL 14/14 V3.2.0 LIVE VERIFICATION TESTS PASSED!")
+        # 15. Native Swift Coordinate Ownership Verification (label-spoofing guard)
+        oob, d_oob, oob_err = cli.call_tool("app_act", {"action": "click_xy", "app": target_app, "x": 99999, "y": 99999})
+        print(f"[15/15] Coord Ownership Guard | denied={oob.get('policy_denied')} code={oob.get('code')} ({d_oob:.1f}ms)")
+        assert oob.get("policy_denied") and oob.get("code") == "COORD_OUT_OF_TARGET_WINDOW" and oob_err
+
+        print("\nALL 15/15 V3.3.0 LIVE VERIFICATION TESTS PASSED!")
     except Exception as e:
         print(f"\nTEST FAILED: {e}")
         sys.exit(1)

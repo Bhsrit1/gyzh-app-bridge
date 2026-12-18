@@ -1,9 +1,10 @@
 """
-Structured JSONL Audit Log with Secret Redaction & Fast Tail Query.
-Writes rotating audit entries to `logs/audit.jsonl` so every desktop automation call
-can be replayed, inspected, and accounted for.
+Structured JSONL Audit Log with Secret & Content Digest Redaction & Fast Tail Query (v3.3.0).
+Sensitive payload fields (`text`, `script`, `expression`, `code`, `prompt`) are NEVER written
+in plaintext to `logs/audit.jsonl`; only their length and 12-char SHA-256 digest are recorded.
 """
 from collections import deque
+import hashlib
 import json
 import os
 import re
@@ -11,11 +12,20 @@ import threading
 import time
 
 REDACT_KEYS = {"password", "token", "secret", "api_key", "apikey", "authorization", "cookie", "key", "private_key"}
+DIGEST_ONLY_KEYS = {"text", "script", "expression", "code", "prompt"}
 SECRET_PATTERNS = [
     re.compile(r"(gh[pousr]_[A-Za-z0-9]{16,})"),
     re.compile(r"(sk-[A-Za-z0-9_-]{16,})"),
     re.compile(r"(Bearer\s+[A-Za-z0-9._-]{12,})", re.I),
 ]
+
+
+def _digest_string(s: str) -> dict:
+    return {
+        "redacted": "digest_only",
+        "len": len(s),
+        "sha256": hashlib.sha256(s.encode("utf-8", "ignore")).hexdigest()[:12],
+    }
 
 
 def _redact_value(v):
@@ -36,8 +46,11 @@ def redact_params(params: dict) -> dict:
         return {}
     out = {}
     for k, v in params.items():
-        if str(k).lower() in REDACT_KEYS:
+        kl = str(k).lower()
+        if kl in REDACT_KEYS:
             out[k] = "[REDACTED]"
+        elif kl in DIGEST_ONLY_KEYS and isinstance(v, str):
+            out[k] = _digest_string(v)
         else:
             out[k] = _redact_value(v)
     return out

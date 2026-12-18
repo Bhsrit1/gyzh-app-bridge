@@ -13,7 +13,7 @@ Built with a modular Apple Silicon native Swift worker (`AXUIElement` + `ScreenC
 
 ---
 
-## Modular Architecture (v3.2.0)
+## Modular Architecture (v3.3.0)
 
 ```text
 gyzh-app-bridge/

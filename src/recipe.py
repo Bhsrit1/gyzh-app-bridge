@@ -1,7 +1,12 @@
 """
-Hardened Declarative Restricted-DSL Recipe Engine with SHA-256 Integrity Verification.
-By default, recipes may only invoke safe declarative UI actions (plus read-only adapters if permitted).
-Trusted steps (`applescript`, `cdp_eval`, write `adapter`) are blocked unless explicitly enabled in policy.json.
+Hardened Declarative Restricted-DSL Recipe Engine (v3.3.0).
+Integrity & trust model:
+  - Embedded `_sha256` detects accidental/external edits to recipe JSON files.
+  - Trust anchor lives in `policy.json` (`recipe_sha256_allowlist`): when non-empty,
+    only recipes whose computed SHA-256 appears in the allowlist may run.
+  - Trusted script steps (`applescript`, `cdp_eval`) require BOTH `allow_trusted_recipe_steps`
+    AND the corresponding global script switch (`allow_applescript` / `allow_cdp_eval`) — AND logic,
+    so a recipe can never bypass a disabled script switch.
 """
 import hashlib
 import json
@@ -59,6 +64,8 @@ def validate_recipe(recipe: dict, policy_cfg: dict = None, is_readonly_adapter_f
     pol = policy_cfg or {}
     allow_trusted = bool(pol.get("allow_trusted_recipe_steps", False))
     allow_ro_adapter = bool(pol.get("allow_readonly_recipe_adapters", True))
+    allow_as = bool(pol.get("allow_applescript", False))
+    allow_cdp = bool(pol.get("allow_cdp_eval", False))
 
     for idx, st in enumerate(steps):
         if not isinstance(st, dict):
@@ -72,13 +79,21 @@ def validate_recipe(recipe: dict, policy_cfg: dict = None, is_readonly_adapter_f
             if allow_trusted or (allow_ro_adapter and is_ro):
                 continue
             return False, f"Step {idx} uses write/untrusted adapter action '{ad_act}' disallowed in recipes by policy"
-        if act in TRUSTED_STEP_ACTIONS:
-            if allow_trusted:
+        if act == "applescript":
+            if allow_trusted and allow_as:
                 continue
             return (
                 False,
-                f"Step {idx} uses restricted action '{act}' which is disabled in recipes by default "
-                "(enable allow_trusted_recipe_steps in policy.json to opt in)",
+                f"Step {idx} uses 'applescript' which requires BOTH allow_trusted_recipe_steps=true "
+                "AND allow_applescript=true in policy.json",
+            )
+        if act == "cdp_eval":
+            if allow_trusted and allow_cdp:
+                continue
+            return (
+                False,
+                f"Step {idx} uses 'cdp_eval' which requires BOTH allow_trusted_recipe_steps=true "
+                "AND allow_cdp_eval=true in policy.json",
             )
         return False, f"Step {idx} uses disallowed action '{act}'. Safe actions: {sorted(SAFE_STEP_ACTIONS)}"
     return True, None
@@ -103,6 +118,7 @@ def list_recipes(recipes_dir: str) -> list:
                 "description": data.get("description", ""),
                 "params_schema": data.get("params", {}),
                 "steps_count": len(data.get("steps") or []),
+                "sha256": actual,
                 "sha256_valid": (stored == actual) if stored else False,
                 "file": fp,
             })
@@ -140,8 +156,17 @@ def load_recipe(recipes_dir: str, recipe_id: str, policy_cfg: dict = None, is_re
     stored = data.get("_sha256")
     actual = compute_recipe_hash(data)
     if not stored or stored != actual:
-        return None, f"Integrity check failed for recipe '{recipe_id}': SHA-256 mismatch (file modified outside app_save_recipe)"
-    ok, err = validate_recipe(data, policy_cfg=policy_cfg, is_readonly_adapter_fn=is_readonly_adapter_fn)
+        return None, f"Checksum mismatch for recipe '{recipe_id}': SHA-256 mismatch (file modified outside app_save_recipe)"
+
+    pol = policy_cfg or {}
+    allowlist = [str(h).strip().lower() for h in (pol.get("recipe_sha256_allowlist") or []) if str(h).strip()]
+    if allowlist and actual.lower() not in allowlist:
+        return (
+            None,
+            f"Recipe '{recipe_id}' (sha256 {actual[:12]}...) is not in policy.json recipe_sha256_allowlist",
+        )
+
+    ok, err = validate_recipe(data, policy_cfg=pol, is_readonly_adapter_fn=is_readonly_adapter_fn)
     if not ok:
         return None, f"Recipe rejected by policy: {err}"
     return data, None

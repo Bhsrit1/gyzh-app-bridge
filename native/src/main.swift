@@ -28,7 +28,7 @@ func _dispatch(_ cmd: String, _ params: [String: Any]) -> [String: Any] {
     switch cmd {
     case "ping":
         return [
-            "ok": true, "pong": true, "version": "3.2.0",
+            "ok": true, "pong": true, "version": "3.3.0",
             "visionWarmupDone": visionWarmupDone,
             "refEpoch": axRefEpoch,
             "cachedRefs": axRefCache.count,
@@ -366,8 +366,17 @@ func _dispatch(_ cmd: String, _ params: [String: Any]) -> [String: Any] {
             return ["ok": false, "error": "Missing x/y"]
         }
         if let q = params["app"] as? String, !q.isEmpty {
-            let (_, err) = resolveAndCheckApp(q, isWrite: true)
+            let (app, err) = resolveAndCheckApp(q, isWrite: true)
             if let e = err { return e }
+            let check = verifyPointInAppWindow(x: x, y: y, targetApp: app!)
+            if !check.ok {
+                return [
+                    "ok": false,
+                    "policy_denied": true,
+                    "code": check.code ?? "COORD_OUT_OF_TARGET_WINDOW",
+                    "error": check.error ?? "Coordinate ownership verification failed"
+                ]
+            }
         }
         let btn = params["button"] as? String ?? "left"
         let clicks = params["clicks"] as? Int ?? 1
@@ -382,8 +391,17 @@ func _dispatch(_ cmd: String, _ params: [String: Any]) -> [String: Any] {
             return ["ok": false, "error": "Missing x1/y1/x2/y2"]
         }
         if let q = params["app"] as? String, !q.isEmpty {
-            let (_, err) = resolveAndCheckApp(q, isWrite: true)
+            let (app, err) = resolveAndCheckApp(q, isWrite: true)
             if let e = err { return e }
+            let check = verifyPointInAppWindow(x: x1, y: y1, targetApp: app!)
+            if !check.ok {
+                return [
+                    "ok": false,
+                    "policy_denied": true,
+                    "code": check.code ?? "COORD_OUT_OF_TARGET_WINDOW",
+                    "error": check.error ?? "Drag start coordinate ownership verification failed"
+                ]
+            }
         }
         performDrag(x1: x1, y1: y1, x2: x2, y2: y2, steps: params["steps"] as? Int ?? 16, durationMs: params["durationMs"] as? Int ?? 240)
         return ["ok": true, "from": [x1, y1], "to": [x2, y2], "foregroundRequired": true]
@@ -433,7 +451,7 @@ guard let firstCmd = args.first else {
 
 if firstCmd == "serve" {
     warmupVisionAsync()
-    emitLine(["ok": true, "ready": true, "version": "3.2.0", "pid": ProcessInfo.processInfo.processIdentifier])
+    emitLine(["ok": true, "ready": true, "version": "3.3.0", "pid": ProcessInfo.processInfo.processIdentifier])
     while let line = readLine() {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { continue }

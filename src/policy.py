@@ -1,17 +1,18 @@
 """
-Hardened Per-App Security Policy, Script Body Scanner, Circuit Breaker & Per-Step Rate Limiter.
-Closes bypass vectors:
+Hardened Per-App Security Policy, Fail-Closed Loader, Circuit Breaker & Per-Step Rate Limiter (v3.3.0).
+Security guarantees:
+  - Fail-closed on malformed/unreadable policy.json (denies all writes & exposes `policy_error`)
+  - Script execution (`allow_applescript`, `allow_cdp_eval`) disabled by default; explicit opt-in required
+  - Recipe trust anchor (`recipe_sha256_allowlist`) is AND-gated with script switches (never bypasses them)
+  - Adapter file SHA-256 allowlist (`adapter_sha256_allowlist` / `enforce_adapter_allowlist`) prevents tampering
   - Enforces protection by both App Name and Bundle ID (and syncs policy down to Swift worker)
-  - Rejects untargeted global writes (click_xy/type/hotkey/drag without app/ref) in balanced/strict modes
-  - Scans AppleScript / JXA source text for references to blocked apps (e.g. `tell application "1Password"`)
-  - Counts rate limits per step AND per app
-  - Trips a 30s per-app circuit breaker after consecutive failures
-  - Enforces confirmation gates for sensitive actions and recipe saves
+  - Rejects untargeted global writes in balanced/strict modes
+  - Counts rate limits per step AND per app, with a 30s per-app circuit breaker
 """
 from collections import defaultdict, deque
+import hashlib
 import json
 import os
-import re
 import threading
 import time
 
@@ -38,10 +39,13 @@ DEFAULT_POLICY = {
     ],
     "allow_untargeted_write": False,
     "allow_code_compile": False,
-    "allow_applescript": True,
-    "allow_cdp_eval": True,
-    "allow_trusted_recipe_steps": False,  # Controls applescript / cdp_eval inside recipes
-    "allow_readonly_recipe_adapters": True,  # Allows read-only adapter calls in recipes (e.g. status/battery/read_messages)
+    "allow_applescript": False,
+    "allow_cdp_eval": False,
+    "allow_trusted_recipe_steps": False,  # Must ALSO satisfy allow_applescript / allow_cdp_eval (AND)
+    "allow_readonly_recipe_adapters": True,
+    "recipe_sha256_allowlist": [],  # Optional trust anchor: if non-empty, only listed recipe hashes may run
+    "adapter_sha256_allowlist": {},  # Optional: {"adapter_id": "<sha256>"} verified before execution
+    "enforce_adapter_allowlist": False,  # If True, every adapter must be present & match adapter_sha256_allowlist
     "max_write_steps_per_minute": 120,
     "max_write_steps_per_app_per_minute": 60,
     "circuit_breaker_failures": 5,
@@ -51,14 +55,23 @@ DEFAULT_POLICY = {
 
 READONLY_ADAPTER_PREFIXES = (
     "status", "list", "read", "get", "tabs", "active",
-    "cdp_tabs", "cdp_read", "battery", "volume_get",
-    "finder_state", "clipboard_get", "version", "ping",
+    "cdp_tabs", "cdp_read", "cdp_status", "cdp_list",
+    "battery", "volume_get", "finder_state", "clipboard_get",
+    "version", "ping",
 )
 
 
 def is_readonly_adapter_action(action: str) -> bool:
     a = str(action or "").lower().strip()
     return any(a == p or a.startswith(p) for p in READONLY_ADAPTER_PREFIXES)
+
+
+def compute_file_sha256(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 class PolicyEngine:
@@ -70,29 +83,56 @@ class PolicyEngine:
         self._fail_streaks = defaultdict(int)
         self._circuit_until = {}  # app_key -> unix ts
         self._override = config_override
+        self._last_error = None
+
+    def get_mtime(self) -> float:
+        if not self.policy_path or not os.path.isfile(self.policy_path):
+            return 0.0
+        try:
+            return os.path.getmtime(self.policy_path)
+        except OSError:
+            return -1.0
 
     def load(self) -> dict:
         cfg = dict(DEFAULT_POLICY)
+        policy_error = None
         if self._override is not None:
             cfg.update(self._override)
-        elif self.policy_path and os.path.isfile(self.policy_path):
+        elif self.policy_path and os.path.exists(self.policy_path):
             try:
                 with open(self.policy_path, "r", encoding="utf-8") as f:
                     user_cfg = json.load(f)
-                if isinstance(user_cfg, dict):
-                    cfg.update(user_cfg)
-            except Exception:
-                pass
-        if os.environ.get("GYZH_ALLOW_CODE_COMPILE") == "1":
-            cfg["allow_code_compile"] = True
-        if os.environ.get("GYZH_POLICY_MODE"):
-            cfg["mode"] = os.environ["GYZH_POLICY_MODE"].lower()
+                if not isinstance(user_cfg, dict):
+                    raise ValueError("policy.json root must be a JSON object")
+                cfg.update(user_cfg)
+            except Exception as e:
+                policy_error = f"Malformed policy.json ({self.policy_path}): {e}"
+                cfg["mode"] = "fail_closed"
+                cfg["allow_applescript"] = False
+                cfg["allow_cdp_eval"] = False
+                cfg["allow_code_compile"] = False
+                cfg["allow_untargeted_write"] = False
+                cfg["allow_trusted_recipe_steps"] = False
+
+        if not policy_error:
+            if os.environ.get("GYZH_ALLOW_CODE_COMPILE") == "1":
+                cfg["allow_code_compile"] = True
+            if os.environ.get("GYZH_POLICY_MODE"):
+                cfg["mode"] = os.environ["GYZH_POLICY_MODE"].lower()
+
+        cfg["_policy_error"] = policy_error
+        self._last_error = policy_error
         return cfg
+
+    @property
+    def last_error(self):
+        return self._last_error
 
     def export_for_worker(self) -> dict:
         cfg = self.load()
         return {
             "mode": cfg.get("mode", "balanced"),
+            "failClosed": bool(cfg.get("_policy_error")),
             "blockedBundleIds": list(cfg.get("blocked_bundle_ids") or []),
             "blockedNames": list(cfg.get("blocked_apps") or []),
             "allowedBundleIds": list(cfg.get("allowed_bundle_ids") or []),
@@ -131,6 +171,9 @@ class PolicyEngine:
 
     def check_app(self, app_name: str, is_write: bool = False, bundle_id: str = "") -> tuple:
         cfg = self.load()
+        if cfg.get("_policy_error") and is_write:
+            return False, f"Fail-closed policy error (writes denied): {cfg['_policy_error']}"
+
         target = (app_name or "").strip().lower()
         bid = (bundle_id or "").strip().lower()
 
@@ -161,14 +204,26 @@ class PolicyEngine:
 
         return True, None
 
-    def check_script_body(self, script: str) -> tuple:
-        """Scan AppleScript/JXA text for mentions of blocked sensitive apps."""
+    def check_adapter_integrity(self, adapter_id: str, file_path: str) -> tuple:
+        """Verify adapter file SHA-256 against policy.json adapter_sha256_allowlist when configured."""
         cfg = self.load()
-        low = (script or "").lower()
-        for blocked in list(cfg.get("blocked_apps") or []) + list(cfg.get("blocked_bundle_ids") or []):
-            bl = str(blocked).strip().lower()
-            if len(bl) >= 3 and bl in low:
-                return False, f"Blocked by security policy: script references protected app '{blocked}'"
+        if cfg.get("_policy_error"):
+            return False, f"Fail-closed policy error (adapter execution denied): {cfg['_policy_error']}"
+        allowlist = cfg.get("adapter_sha256_allowlist") or {}
+        enforced = bool(cfg.get("enforce_adapter_allowlist", False))
+        expected = allowlist.get(adapter_id)
+        if not enforced and not expected:
+            return True, None
+        if not expected:
+            return False, f"Adapter '{adapter_id}' is not registered in policy.json adapter_sha256_allowlist"
+        if not file_path or not os.path.isfile(file_path):
+            return False, f"Adapter file missing for integrity check: '{adapter_id}'"
+        actual = compute_file_sha256(file_path)
+        if actual.lower() != str(expected).strip().lower():
+            return (
+                False,
+                f"Adapter '{adapter_id}' SHA-256 mismatch (expected {str(expected)[:12]}..., got {actual[:12]}...)",
+            )
         return True, None
 
     def check_rate_limit(self, is_write: bool, app_key: str = "", cost: int = 1) -> tuple:
@@ -216,6 +271,23 @@ class PolicyEngine:
         args = args or {}
         app = str(args.get("app") or "")
 
+        read_only_tools = {
+            "app_status", "app_probe", "app_inspect", "app_cdp_probe",
+            "app_reverse_analyze", "app_register_hint", "app_list_recipes", "app_audit_tail",
+        }
+        is_write = tool_name not in read_only_tools
+
+        if tool_name == "app_act" and str(args.get("action", "")) in ("wait_for", "ax_find"):
+            is_write = False
+        if tool_name == "app_find_image" and not args.get("click"):
+            is_write = False
+        if tool_name == "app_adapter_call" and is_readonly_adapter_action(args.get("action", "")):
+            is_write = False
+
+        # Fail-closed guard: any malformed policy.json blocks all write operations immediately
+        if cfg.get("_policy_error") and is_write:
+            return False, f"Fail-closed policy error (writes denied): {cfg['_policy_error']}"
+
         if tool_name == "app_compile_adapter":
             if not cfg.get("allow_code_compile", False):
                 return (
@@ -232,36 +304,29 @@ class PolicyEngine:
             return self.check_rate_limit(is_write=True, app_key="_recipe")
 
         if tool_name == "app_applescript":
-            if not cfg.get("allow_applescript", True):
-                return False, "AppleScript execution is disabled in policy.json"
-            ok_s, err_s = self.check_script_body(str(args.get("script") or ""))
-            if not ok_s:
-                return False, err_s
+            if not cfg.get("allow_applescript", False):
+                return (
+                    False,
+                    "AppleScript/JXA execution is disabled by default policy "
+                    "(enable allow_applescript: true in policy.json to opt in)",
+                )
             return self.check_rate_limit(is_write=True, app_key="_applescript")
 
         if tool_name == "app_cdp_eval":
-            if not cfg.get("allow_cdp_eval", True):
-                return False, "CDP JS evaluation is disabled in policy.json"
+            if not cfg.get("allow_cdp_eval", False):
+                return (
+                    False,
+                    "CDP JS evaluation is disabled by default policy "
+                    "(enable allow_cdp_eval: true in policy.json to opt in)",
+                )
             return self.check_rate_limit(is_write=True, app_key="_cdp")
 
-        read_only_tools = {
-            "app_status", "app_probe", "app_inspect", "app_cdp_probe",
-            "app_reverse_analyze", "app_register_hint", "app_list_recipes", "app_audit_tail",
-        }
-        is_write = tool_name not in read_only_tools
+        if tool_name == "app_act" and is_write:
+            ok_t, err_t = self.check_step_write_target(str(args.get("action", "")), args)
+            if not ok_t:
+                return False, err_t
 
-        if tool_name == "app_act":
-            act = str(args.get("action", ""))
-            if act in ("wait_for", "ax_find"):
-                is_write = False
-            else:
-                ok_t, err_t = self.check_step_write_target(act, args)
-                if not ok_t:
-                    return False, err_t
-
-        if tool_name == "app_find_image" and not args.get("click"):
-            is_write = False
-        elif tool_name == "app_find_image" and args.get("click"):
+        if tool_name == "app_find_image" and args.get("click"):
             ok_t, err_t = self.check_step_write_target("click_image", args)
             if not ok_t:
                 return False, err_t
@@ -269,8 +334,6 @@ class PolicyEngine:
         if tool_name == "app_adapter_call":
             act = str(args.get("action", "")).lower()
             app = app or str(args.get("adapter") or "")
-            if is_readonly_adapter_action(act):
-                is_write = False
             req_conf = [str(x).lower() for x in (cfg.get("require_confirm_actions") or [])]
             if act in req_conf and not (args.get("params") or {}).get("confirm"):
                 return False, f"Confirmation gate: action '{act}' requires params.confirm=True"

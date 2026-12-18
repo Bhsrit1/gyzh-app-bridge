@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-gyzh-app-bridge v3.2.0: Hardened, Modular, Concurrent macOS Automation MCP Server.
+gyzh-app-bridge v3.3.0: Hardened, Modular, Concurrent macOS Automation MCP Server.
 Zero external Python dependencies.
 
 Upgrades in v3.2.0:
@@ -50,12 +50,27 @@ SERVER_INSTRUCTIONS = (
 
 POLICY = policy.PolicyEngine(POLICY_FILE)
 WORKER = CoreWorker(CORE_BIN, policy_provider=POLICY.export_for_worker)
-LEASE = lease_mod.InputLeaseManager(default_wait_sec=10.0)
+LEASE = lease_mod.InputLeaseManager(default_wait_sec=10.0, lock_path=os.path.join(LOGS_DIR, "input.lease.lock"))
 AUDIT = audit.AuditLog(AUDIT_FILE)
 SNAPSHOTS = compact.SnapshotStore()
 STDOUT_LOCK = threading.Lock()
 CANCELLED_IDS = set()
 CANCEL_LOCK = threading.Lock()
+_POLICY_SYNC_LOCK = threading.Lock()
+_LAST_POLICY_MTIME = POLICY.get_mtime()
+
+
+def _maybe_sync_policy():
+    global _LAST_POLICY_MTIME
+    cur = POLICY.get_mtime()
+    if cur != _LAST_POLICY_MTIME:
+        with _POLICY_SYNC_LOCK:
+            if cur != _LAST_POLICY_MTIME:
+                _LAST_POLICY_MTIME = cur
+                try:
+                    WORKER.sync_policy(POLICY.export_for_worker())
+                except Exception as e:
+                    logger.warning("Failed to re-sync policy to worker: %s", e)
 
 # mtime-cached adapter registry (no repeated exec_module on every call)
 _ADAPTER_CACHE = {}  # fname -> {"mtime": float, "entry": dict}
@@ -263,7 +278,7 @@ def tool_app_status(_args, _req_id=None):
     ]
     return {
         "ok": True,
-        "version": "3.2.0",
+        "version": "3.3.0",
         "frontmost": front if front.get("ok") else None,
         "worker": ping,
         "diagnostics": WORKER.diagnostics(),
@@ -271,9 +286,15 @@ def tool_app_status(_args, _req_id=None):
         "permissions": perms,
         "policy": {
             "mode": pol["mode"],
+            "policy_error": pol.get("_policy_error"),
             "allow_untargeted_write": pol["allow_untargeted_write"],
+            "allow_applescript": pol["allow_applescript"],
+            "allow_cdp_eval": pol["allow_cdp_eval"],
             "allow_code_compile": pol["allow_code_compile"],
             "allow_trusted_recipe_steps": pol["allow_trusted_recipe_steps"],
+            "recipe_allowlist_count": len(pol.get("recipe_sha256_allowlist") or []),
+            "adapter_allowlist_enforced": bool(pol.get("enforce_adapter_allowlist", False)),
+            "adapter_allowlist_count": len(pol.get("adapter_sha256_allowlist") or {}),
             "max_write_steps_per_minute": pol["max_write_steps_per_minute"],
             "blocked_apps_count": len(pol.get("blocked_apps") or []),
             "blocked_bundle_ids_count": len(pol.get("blocked_bundle_ids") or []),
@@ -623,6 +644,9 @@ def tool_app_adapter_call(args, _req_id=None):
     entry = adapters.get(adapter_id)
     if not entry or "run" not in entry:
         return {"ok": False, "error": f"Adapter not found: {adapter_id}", "available": list(adapters.keys())}
+    ok_int, err_int = POLICY.check_adapter_integrity(adapter_id, entry.get("file", ""))
+    if not ok_int:
+        return {"ok": False, "policy_denied": True, "error": err_int}
     try:
         fn = entry["run"]
         sig = inspect.signature(fn)
@@ -646,16 +670,19 @@ def tool_app_cdp_probe(args, _req_id=None):
 
 
 def tool_app_cdp_eval(args, _req_id=None):
+    pol = POLICY.load()
+    if pol.get("_policy_error") or not pol.get("allow_cdp_eval", False):
+        return {"ok": False, "policy_denied": True, "error": "CDP JS evaluation is disabled by policy"}
     return cdp.eval_cdp(args)
 
 
 def tool_app_applescript(args, _req_id=None):
+    pol = POLICY.load()
+    if pol.get("_policy_error") or not pol.get("allow_applescript", False):
+        return {"ok": False, "policy_denied": True, "error": "AppleScript/JXA execution is disabled by policy"}
     script = args.get("script", "")
     if not script:
         return {"ok": False, "error": "Missing script"}
-    ok_s, err_s = POLICY.check_script_body(script)
-    if not ok_s:
-        return {"ok": False, "policy_denied": True, "error": err_s}
     lang = (args.get("language") or "applescript").lower()
     timeout = float(args.get("timeout_sec", 10.0))
     cmd = ["/usr/bin/osascript"]
@@ -677,12 +704,14 @@ def tool_app_applescript(args, _req_id=None):
         return {"ok": False, "layer": "L1_APPLESCRIPT", "error": str(e)}
 
 
-def _run_batch_steps(steps: list, default_app: str, on_error: str, req_id=None):
+def _run_batch_steps(steps: list, default_app: str, on_error: str, req_id=None, lease_id: str = None):
     results = []
     all_ok = True
     failure_snapshot = None
 
     for idx, step in enumerate(steps):
+        if lease_id:
+            LEASE.renew(lease_id)
         if not isinstance(step, dict):
             results.append({"step": idx, "ok": False, "error": "Invalid step object"})
             all_ok = False
@@ -764,14 +793,14 @@ def tool_app_batch(args, req_id=None):
         for s in steps
     )
 
-    def _run_inner(queue_ms=0.0):
+    def _run_inner(queue_ms=0.0, lease_id: str = None):
         prev_front = WORKER.call("frontmost") if restore_focus else None
         t_all = time.time()
         rollback_results = None
         try:
-            all_ok, results, failure_snapshot = _run_batch_steps(steps, default_app, on_error, req_id=req_id)
+            all_ok, results, failure_snapshot = _run_batch_steps(steps, default_app, on_error, req_id=req_id, lease_id=lease_id)
             if not all_ok and on_error == "rollback" and rollback_steps:
-                _, rollback_results, _ = _run_batch_steps(rollback_steps, default_app, "continue", req_id=req_id)
+                _, rollback_results, _ = _run_batch_steps(rollback_steps, default_app, "continue", req_id=req_id, lease_id=lease_id)
         finally:
             if restore_focus and prev_front and prev_front.get("ok") and prev_front.get("name"):
                 WORKER.call("focus", {"app": prev_front["name"]})
@@ -794,10 +823,10 @@ def tool_app_batch(args, req_id=None):
     if needs_lease:
         try:
             with LEASE.hold(owner=f"batch:{default_app or 'multi'}") as ls:
-                return _run_inner(queue_ms=ls["queue_ms"])
+                return _run_inner(queue_ms=ls["queue_ms"], lease_id=ls["lease_id"])
         except lease_mod.InputLeaseError as e:
             return {"ok": False, "code": "BUSY", "error": str(e)}
-    return _run_inner(queue_ms=0.0)
+    return _run_inner(queue_ms=0.0, lease_id=None)
 
 
 def tool_app_list_recipes(_args, _req_id=None):
@@ -1181,7 +1210,7 @@ def _handle_request(req: dict):
             "result": {
                 "protocolVersion": negotiated,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "gyzh-app-bridge", "version": "3.2.0"},
+                "serverInfo": {"name": "gyzh-app-bridge", "version": "3.3.0"},
                 "instructions": SERVER_INSTRUCTIONS,
             },
         })
@@ -1206,6 +1235,7 @@ def _handle_request(req: dict):
             })
             return
 
+        _maybe_sync_policy()
         ok_pol, err_pol = POLICY.check_tool(name, arguments)
         if not ok_pol:
             dt = round((time.time() - t0) * 1000, 1)

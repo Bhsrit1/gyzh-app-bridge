@@ -33,6 +33,7 @@ func logDiag(_ msg: String) {
 // MARK: - Worker-Side Enforced Bundle-ID Security Policy (Defense in Depth)
 struct WorkerPolicy {
     var mode: String = "balanced"
+    var failClosed: Bool = false
     var blockedBundleIds: Set<String> = [
         "com.apple.keychainaccess",
         "com.1password.1password",
@@ -52,6 +53,7 @@ var workerPolicy = WorkerPolicy()
 
 func syncWorkerPolicy(from params: [String: Any]) {
     if let m = params["mode"] as? String { workerPolicy.mode = m.lowercased() }
+    if let fc = params["failClosed"] as? Bool { workerPolicy.failClosed = fc }
     if let arr = params["blockedBundleIds"] as? [String] {
         workerPolicy.blockedBundleIds = Set(arr.map { $0.lowercased() })
     }
@@ -67,6 +69,9 @@ func syncWorkerPolicy(from params: [String: Any]) {
 }
 
 func checkWorkerPolicyForApp(_ app: NSRunningApplication, isWrite: Bool) -> String? {
+    if workerPolicy.failClosed && isWrite {
+        return "Worker fail-closed policy denied write (policy.json error)"
+    }
     let bid = (app.bundleIdentifier ?? "").lowercased()
     let name = (app.localizedName ?? "").lowercased()
 
@@ -156,4 +161,41 @@ func getWindowsForPID(_ pid: pid_t) -> [[String: Any]] {
     }
     result.sort { ($0["area"] as? Double ?? 0) > ($1["area"] as? Double ?? 0) }
     return result
+}
+
+/// Verify that global screen coordinate (x, y) actually belongs to an on-screen window of `targetApp`,
+/// and is NOT occluded at that point by a protected/blocked app window (prevents label-spoofing clicks).
+func verifyPointInAppWindow(x: Double, y: Double, targetApp: NSRunningApplication) -> (ok: Bool, code: String?, error: String?) {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+        return (false, "WINDOW_LIST_UNAVAILABLE", "Unable to query on-screen CGWindowList for coordinate ownership verification")
+    }
+    let targetPID = targetApp.processIdentifier
+    let targetName = targetApp.localizedName ?? "pid:\(targetPID)"
+
+    // CGWindowListCopyWindowInfo returns windows in front-to-back Z-order.
+    for w in list {
+        let layer = w[kCGWindowLayer as String] as? Int ?? 0
+        if layer != 0 { continue }
+        guard let ownerPID = w[kCGWindowOwnerPID as String] as? pid_t else { continue }
+        let bounds = w[kCGWindowBounds as String] as? [String: Any] ?? [:]
+        let wx = bounds["X"] as? Double ?? 0
+        let wy = bounds["Y"] as? Double ?? 0
+        let ww = bounds["Width"] as? Double ?? 0
+        let wh = bounds["Height"] as? Double ?? 0
+        if ww < 20 || wh < 20 { continue }
+
+        let contains = (x >= wx && x <= wx + ww && y >= wy && y <= wy + wh)
+        if !contains { continue }
+
+        if ownerPID == targetPID {
+            return (true, nil, nil)
+        }
+        // Check if an occluding window above target belongs to a blocked app
+        if let occluder = NSRunningApplication(processIdentifier: ownerPID),
+           let denied = checkWorkerPolicyForApp(occluder, isWrite: true) {
+            return (false, "OCCLUDED_BY_PROTECTED_APP", "Coordinate (\(Int(x)), \(Int(y))) is covered by protected window '\(occluder.localizedName ?? "")': \(denied)")
+        }
+    }
+
+    return (false, "COORD_OUT_OF_TARGET_WINDOW", "Coordinate (\(Int(x)), \(Int(y))) does not fall within any visible window of '\(targetName)' (pid \(targetPID))")
 }

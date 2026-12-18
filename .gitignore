@@ -1,0 +1,16 @@
+# Compiled native binary (build via ./build.sh)
+native/gyzh-mac-core
+native/*.new
+
+# Runtime logs & temp captures
+logs/
+*.log
+*.tmp
+
+# Python caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# macOS clutter
+.DS_Store

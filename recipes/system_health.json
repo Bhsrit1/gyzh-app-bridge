@@ -1,7 +1,7 @@
 {
   "id": "system_health",
   "app": "",
-  "description": "Read-only system health check (battery + volume + frontmost app) via declarative DSL.",
+  "description": "Read-only system health check (battery + volume + Finder state) using safe read-only adapters only (no AppleScript step).",
   "params": {},
   "restore_focus": false,
   "stop_on_error": true,
@@ -17,8 +17,10 @@
       "adapter_action": "volume_get"
     },
     {
-      "action": "applescript",
-      "script": "tell application \"System Events\" to get name of first process whose frontmost is true"
+      "action": "adapter",
+      "adapter": "macos_system",
+      "adapter_action": "finder_state"
     }
-  ]
+  ],
+  "_sha256": "fa7d9d516b17c5dff9c77fac9b8a4bd380ebc1611b7c2948a4e820b19c6708f4"
 }

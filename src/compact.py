@@ -120,6 +120,7 @@ def pack_inspect_response(
     offset: int = 0,
     limit: int = 60,
     store: SnapshotStore = None,
+    session_id: str = "default",
 ) -> dict:
     """Format AX or OCR result into token-efficient paginated/diffed output."""
     if not raw_data.get("ok"):
@@ -127,7 +128,7 @@ def pack_inspect_response(
 
     items = raw_data.get("items") or []
     is_ax = layer == "L2_AX_TREE"
-    key = f"{(app or 'screen').lower()}::{layer}"
+    key = f"{session_id}::{(app or 'screen').lower()}::{layer}"
     offset = max(0, int(offset or 0))
     limit = max(1, min(300, int(limit or 60)))
 

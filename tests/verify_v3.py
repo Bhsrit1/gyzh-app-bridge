@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """
-gyzh-app-bridge v3.0.0 Live macOS 12-Point End-to-End Verification & Benchmark Suite.
+gyzh-app-bridge v3.2.0 Live macOS 14-Point Verification & Benchmark Suite.
 Verifies:
-  1.  Handshake v3.0.0 & 16 tools
-  2.  Status + frontmost app + policy summary + recipes
-  3.  Security policy enforcement (blocks Keychain Access & default app_compile_adapter)
+  1.  MCP protocol version negotiation (2025-06-18), ping, instructions & 17 tools
+  2.  Status + displays + p50/p95 diagnostics + active lease + SHA-256 verified recipes
+  3.  Security policy enforcement (Keychain blocked, untargeted click_xy blocked, AppleScript 1Password blocked, code compile blocked, isError=True)
   4.  L1 Native Adapter (macos_system.battery) & L1 AppleScript
   5.  L1 CDP WebSocket JS Eval (auto-detects active CDP port)
-  6.  L2 Deep AX Semantic Search (ax_find: compositeText + path + scored @eN refs)
-  7.  Model-Oriented Compression Benchmark (compact vs raw JSON token reduction %)
-  8.  Incremental Diff Mode (2nd inspect returns 0 added/removed/changed)
-  9.  L3 ScreenCaptureKit GPU Capture + Warm Apple Vision NPU OCR (compact mode)
-  10. L3 Accelerate vDSP Pyramid NCC Icon Template Matching
-  11. Declarative Recipe Execution (`system_health`) + `app_batch` restore_focus & expect assertions
-  12. Concurrent Non-Blocking Dispatch (app_status completes in <50ms WHILE wait_for is running!) + SIGKILL Crash Auto-Recovery
+  6.  L2 Deep AX Semantic Search (@g1eN monotonic refs + locators + AXIdentifier)
+  7.  Stale Ref detection (`@g99e999` returns explicit `STALE_REF`)
+  8.  Token Compression Benchmark (compact vs raw payload reduction %)
+  9.  Session-isolated Incremental Diff Mode
+  10. L3 ScreenCaptureKit GPU Capture + Warm Apple Vision NPU OCR
+  11. L3 Accelerate vDSP Pyramid NCC Icon Template Matching
+  12. SHA-256 Verified Declarative Recipe (`system_health`) + structured expect assertion
+  13. Concurrent Non-Blocking Proof (fast read completes during active wait_for) + wait_for disappear false-positive guard
+  14. Structured JSONL Audit Replay (`app_audit_tail`) + SIGKILL Crash Auto-Recovery
 """
 import json
 import os
@@ -75,7 +77,9 @@ class ConcurrentMCPClient:
 
     def call_tool(self, name, arguments=None, timeout=30.0):
         msg, dt = self.req("tools/call", {"name": name, "arguments": arguments or {}}, timeout=timeout)
-        return json.loads(msg["result"]["content"][0]["text"]), dt
+        res_obj = msg["result"]
+        body = json.loads(res_obj["content"][0]["text"])
+        return body, dt, bool(res_obj.get("isError", False))
 
     def close(self):
         try:
@@ -106,114 +110,129 @@ def pick_visible_app(running_apps):
 def main():
     cli = ConcurrentMCPClient()
     try:
-        # 1. Handshake
-        init_res, dt_i = cli.req("initialize")
+        # 1. Protocol negotiation, ping, instructions & 17 tools
+        init_res, dt_i = cli.req("initialize", {"protocolVersion": "2025-06-18"})
+        ping_res, dt_p = cli.req("ping")
         tools_res, dt_t = cli.req("tools/list")
         names = [t["name"] for t in tools_res["result"]["tools"]]
-        print(f"[1/12] Handshake v{init_res['result']['serverInfo']['version']} | {len(names)} tools ({dt_i:.1f}ms / {dt_t:.1f}ms)")
-        assert len(names) == 16, f"Expected 16 tools, got {len(names)}"
+        proto = init_res["result"]["protocolVersion"]
+        ver = init_res["result"]["serverInfo"]["version"]
+        has_instr = bool(init_res["result"].get("instructions"))
+        print(f"[1/14] MCP Handshake v{ver} | proto={proto} | ping_ok={'result' in ping_res} ({dt_p:.1f}ms) | {len(names)} tools | instructions={has_instr}")
+        assert proto == "2025-06-18" and len(names) == 17 and has_instr
 
-        # 2. Status
-        st, dt = cli.call_tool("app_status")
+        # 2. Status + displays + recipes
+        st, dt, is_err = cli.call_tool("app_status")
         perms = st["permissions"]
         worker_pid_1 = st["worker"]["pid"]
         target_app = pick_visible_app(st.get("running_apps", []))
-        print(f"[2/12] Status ok={st['ok']} | frontmost={st.get('frontmost',{}).get('name')} | policy={st['policy']['mode']} | recipes={len(st['declarative_recipes'])} ({dt:.1f}ms)")
-        assert st["ok"] and len(st["declarative_recipes"]) >= 2
+        print(f"[2/14] Status ok={st['ok']} | displays={len(perms.get('displays',[]))} | recipes={len(st['declarative_recipes'])} | target={target_app} ({dt:.1f}ms)")
+        assert st["ok"] and not is_err and all(r.get("sha256_valid") for r in st["declarative_recipes"])
 
-        # 3. Security policy gates
-        blk, _ = cli.call_tool("app_act", {"action": "click_text", "app": "Keychain Access", "match": "Login"})
-        cmp_blk, _ = cli.call_tool("app_compile_adapter", {"adapter_id": "test_x", "code": "x=1"})
-        print(f"[3/12] Policy Gates | Keychain blocked={blk.get('policy_denied')} | CodeCompile blocked={cmp_blk.get('policy_denied')}")
-        assert blk.get("policy_denied") is True and cmp_blk.get("policy_denied") is True
+        # 3. Security gates + isError=True compliance
+        b1, _, e1 = cli.call_tool("app_act", {"action": "click_text", "app": "Keychain Access", "match": "Login"})
+        b2, _, e2 = cli.call_tool("app_act", {"action": "click_xy", "x": 100, "y": 100})
+        b3, _, e3 = cli.call_tool("app_applescript", {"script": 'tell application "1Password" to activate'})
+        b4, _, e4 = cli.call_tool("app_compile_adapter", {"adapter_id": "x", "code": "x=1"})
+        print(f"[3/14] Security Gates | keychain={b1.get('policy_denied')} untargeted={b2.get('policy_denied')} script={b3.get('policy_denied')} compile={b4.get('policy_denied')} | all_isError={e1 and e2 and e3 and e4}")
+        assert all(x.get("policy_denied") for x in (b1, b2, b3, b4)) and all((e1, e2, e3, e4))
 
         # 4. L1 Adapter + AppleScript
-        bat, d_bat = cli.call_tool("app_adapter_call", {"adapter": "macos_system", "action": "battery"})
-        as_res, d_as = cli.call_tool("app_applescript", {"script": "return 40 + 2"})
-        print(f"[4/12] L1 macos_system.battery ok={bat['ok']} ({d_bat:.1f}ms) | AppleScript={as_res.get('stdout')} ({d_as:.1f}ms)")
+        bat, d_bat, _ = cli.call_tool("app_adapter_call", {"adapter": "macos_system", "action": "battery"})
+        as_res, d_as, _ = cli.call_tool("app_applescript", {"script": "return 40 + 2"})
+        print(f"[4/14] L1 battery ok={bat['ok']} ({d_bat:.1f}ms) | AppleScript={as_res.get('stdout')} ({d_as:.1f}ms)")
         assert bat["ok"] and as_res["ok"]
 
         # 5. L1 CDP WebSocket
-        cdp_p, d_cp = cli.call_tool("app_cdp_probe")
+        cdp_p, d_cp, _ = cli.call_tool("app_cdp_probe")
         eps = cdp_p.get("endpoints", [])
         if eps:
-            ev, d_ev = cli.call_tool("app_cdp_eval", {"port": eps[0]["port"], "expression": "JSON.stringify({ok:true,n:42})"})
-            print(f"[5/12] L1 CDP WebSocket port={eps[0]['port']} ok={ev['ok']} ({d_ev:.1f}ms)")
+            ev, d_ev, _ = cli.call_tool("app_cdp_eval", {"port": eps[0]["port"], "expression": "JSON.stringify({sum:42})"})
+            print(f"[5/14] L1 CDP WebSocket port={eps[0]['port']} ok={ev['ok']} ({d_ev:.1f}ms)")
             assert ev["ok"]
         else:
-            print(f"[5/12] L1 CDP Probe ok=True | no active CDP ports ({d_cp:.1f}ms)")
+            print(f"[5/14] L1 CDP Probe ok=True | no active CDP ports ({d_cp:.1f}ms)")
 
-        # 6. Deep L2 AX Semantic Search
+        # 6. L2 Deep AX Find (@gNeM epoch refs + locators)
         if perms["accessibility"] and target_app:
-            af, d_af = cli.call_tool("app_act", {"action": "ax_find", "app": target_app, "match": "", "role": "AXButton", "top_k": 3})
-            print(f"[6/12] L2 Deep AX Find ({target_app}) ok={af['ok']} | refs={af.get('refs')} | total={af.get('totalMatched')} ({d_af:.1f}ms)")
-            assert af["ok"] and len(af.get("refs", [])) >= 1
+            af, d_af, _ = cli.call_tool("app_act", {"action": "ax_find", "app": target_app, "match": "", "role": "AXButton", "top_k": 3})
+            print(f"[6/14] L2 Deep AX Find ({target_app}) ok={af['ok']} | refs={af.get('refs')} | locators={len(af.get('locators',[]))} ({d_af:.1f}ms)")
+            assert af["ok"] and af["refs"][0].startswith("@g") and len(af.get("locators", [])) >= 1
 
-        # 7. Token Compression Benchmark (compact vs raw)
+        # 7. Stale Ref Guard
+        stale, _, stale_err = cli.call_tool("app_act", {"action": "click_ref", "ref": "@g999e999"})
+        print(f"[7/14] Stale Ref Guard | code={stale.get('code')} isError={stale_err}")
+        assert stale.get("code") == "STALE_REF" and stale_err
+
+        # 8. Token Compression Benchmark
         if perms["accessibility"] and target_app:
-            raw_res, _ = cli.call_tool("app_inspect", {"app": target_app, "mode": "ax", "compact": False, "limit": 60})
-            cmp_res, d_cmp = cli.call_tool("app_inspect", {"app": target_app, "mode": "ax", "compact": True, "limit": 60})
+            raw_res, _, _ = cli.call_tool("app_inspect", {"app": target_app, "mode": "ax", "compact": False, "limit": 60})
+            cmp_res, d_cmp, _ = cli.call_tool("app_inspect", {"app": target_app, "mode": "ax", "compact": True, "limit": 60, "session_id": "v32"})
             raw_chars = len(json.dumps(raw_res, ensure_ascii=False))
             cmp_chars = len(json.dumps(cmp_res, ensure_ascii=False))
             saved_pct = (1.0 - cmp_chars / max(1, raw_chars)) * 100.0
-            print(f"[7/12] Token Compression ({target_app} AX) | raw={raw_chars} chars -> compact={cmp_chars} chars (saved {saved_pct:.1f}%) ({d_cmp:.1f}ms)")
+            print(f"[8/14] Token Compression ({target_app} AX) | raw={raw_chars} -> compact={cmp_chars} (saved {saved_pct:.1f}%) ({d_cmp:.1f}ms)")
             assert cmp_res["ok"] and saved_pct > 65.0
 
-            # 8. Incremental Diff Mode
-            diff_res, d_df = cli.call_tool("app_inspect", {"app": target_app, "mode": "ax", "compact": True, "diff": True})
+            # 9. Session-Isolated Incremental Diff
+            diff_res, d_df, _ = cli.call_tool("app_inspect", {"app": target_app, "mode": "ax", "compact": True, "diff": True, "session_id": "v32"})
             df = diff_res["diff"]
-            print(f"[8/12] Incremental Diff ({target_app} AX) | baseline={df['baseline']} added={df['addedCount']} removed={df['removedCount']} changed={df['changedCount']} ({d_df:.1f}ms)")
+            print(f"[9/14] Incremental Diff ({target_app}) | baseline={df['baseline']} added={df['addedCount']} removed={df['removedCount']} changed={df['changedCount']} ({d_df:.1f}ms)")
             assert diff_res["ok"] and not df["baseline"]
 
-        # 9. L3 Warm NPU OCR (compact)
+        # 10. L3 Warm NPU OCR
         if perms["screenRecording"] and target_app:
-            o1, dt1 = cli.call_tool("app_inspect", {"app": target_app, "mode": "ocr", "compact": True, "limit": 40})
-            o2, dt2 = cli.call_tool("app_inspect", {"app": target_app, "mode": "ocr", "compact": True, "limit": 40})
-            print(f"[9/12] L3 Warm NPU OCR ({target_app}) | R1={dt1:.1f}ms | R2(WARM)={dt2:.1f}ms (cap={o2.get('captureMs')}ms ocr={o2.get('ocrMs')}ms total={o2.get('total')})")
+            o1, dt1, _ = cli.call_tool("app_inspect", {"app": target_app, "mode": "ocr", "compact": True, "limit": 40})
+            o2, dt2, _ = cli.call_tool("app_inspect", {"app": target_app, "mode": "ocr", "compact": True, "limit": 40})
+            print(f"[10/14] L3 Warm NPU OCR ({target_app}) | R1={dt1:.1f}ms | R2(WARM)={dt2:.1f}ms (cap={o2.get('captureMs')}ms ocr={o2.get('ocrMs')}ms total={o2.get('total')})")
             assert o1["ok"] and o2["ok"] and o2.get("total", 0) > 0
 
-        # 10. L3 Accelerate SIMD Template Matching
+        # 11. L3 Accelerate SIMD Template Match
         if perms["screenRecording"] and target_app:
-            with tempfile.TemporaryDirectory(prefix="gyzh_v3_tpl_") as td:
+            with tempfile.TemporaryDirectory(prefix="gyzh_v32_tpl_") as td:
                 full_png = os.path.join(td, "win.png")
                 tpl_png = os.path.join(td, "tpl.png")
-                c_res, _ = cli.call_tool("app_inspect", {"app": target_app, "mode": "capture", "save_path": full_png})
+                c_res, _, _ = cli.call_tool("app_inspect", {"app": target_app, "mode": "capture", "save_path": full_png})
                 assert c_res["ok"]
                 crop_png_patch(full_png, tpl_png, 80, 120, 64, 48)
-                fm, d_fm = cli.call_tool("app_find_image", {"app": target_app, "template_path": tpl_png, "threshold": 0.90})
-                print(f"[10/12] L3 Accelerate Template Match ok={fm['ok']} | score={fm['data'].get('score')} ({fm['data'].get('elapsedMs')}ms / rpc={d_fm:.1f}ms)")
+                fm, d_fm, _ = cli.call_tool("app_find_image", {"app": target_app, "template_path": tpl_png, "threshold": 0.90})
+                print(f"[11/14] L3 Accelerate Template Match ok={fm['ok']} | score={fm['data'].get('score')} ({fm['data'].get('elapsedMs')}ms / rpc={d_fm:.1f}ms)")
                 assert fm["ok"] and fm["data"].get("score", 0) >= 0.95
 
-        # 11. Declarative Recipe Execution + Batch expect assertion & restore_focus
-        rec_res, d_rec = cli.call_tool("app_run_recipe", {"recipe_id": "system_health"})
-        print(f"[11/12] Declarative Recipe 'system_health' ok={rec_res['ok']} | {rec_res['completed']}/{rec_res['total']} steps ({d_rec:.1f}ms)")
-        assert rec_res["ok"] and rec_res["completed"] == 3
+        # 12. Declarative SHA-256 Verified Recipe + structured batch expect
+        rec_res, d_rec, _ = cli.call_tool("app_run_recipe", {"recipe_id": "system_health"})
+        b_exp, _, _ = cli.call_tool("app_batch", {
+            "steps": [{"action": "adapter", "adapter": "macos_system", "adapter_action": "battery", "expect": {"path": "ok", "op": "eq", "value": True}}]
+        })
+        print(f"[12/14] Declarative Recipe 'system_health' ok={rec_res['ok']} ({d_rec:.1f}ms) | Structured expect ok={b_exp['ok']}")
+        assert rec_res["ok"] and rec_res["completed"] == 3 and b_exp["ok"]
 
-        # 12a. Concurrent Non-Blocking Dispatch Proof:
-        # Run a 1.2s wait_for in thread A while running macos_system.battery in thread B!
+        # 13. Concurrent Non-Blocking + disappear false-positive guard
+        dis_res, _, _ = cli.call_tool("app_act", {"action": "wait_for", "app": "NoSuchGhostApp999", "match": "x", "condition": "disappear", "timeout_ms": 500})
         wait_out = {}
         def run_wait():
-            wait_out["res"], wait_out["dt"] = cli.call_tool(
+            wait_out["res"], wait_out["dt"], _ = cli.call_tool(
                 "app_act",
-                {"action": "wait_for", "app": target_app, "match": "__NEVER_MATCH_TOKEN_XYZ__", "mode": "ax", "timeout_ms": 1200, "interval_ms": 250},
+                {"action": "wait_for", "app": target_app, "match": "__NEVER_MATCH_XYZ__", "mode": "ax", "timeout_ms": 1000, "interval_ms": 200},
             )
         th = threading.Thread(target=run_wait)
         th.start()
-        time.sleep(0.15)
-        fast_res, fast_dt = cli.call_tool("app_adapter_call", {"adapter": "macos_system", "action": "battery"})
+        time.sleep(0.12)
+        fast_res, fast_dt, _ = cli.call_tool("app_adapter_call", {"adapter": "macos_system", "action": "battery"})
         th.join()
-        print(f"[12a/12] Concurrent Non-Blocking Proof | concurrent battery returned in {fast_dt:.1f}ms while wait_for ran {wait_out['dt']:.1f}ms")
-        assert fast_res["ok"] and fast_dt < 400.0
+        print(f"[13/14] Concurrent Non-Blocking | battery={fast_dt:.1f}ms during wait_for={wait_out['dt']:.1f}ms | disappear_guard={dis_res.get('code')}")
+        assert fast_res["ok"] and fast_dt < 400.0 and dis_res.get("code") == "TARGET_UNAVAILABLE"
 
-        # 12b. SIGKILL Crash Auto-Recovery
+        # 14. Structured Audit Replay + SIGKILL Crash Auto-Recovery
+        aud, _, _ = cli.call_tool("app_audit_tail", {"n": 10, "only_denied": True})
         os.kill(worker_pid_1, signal.SIGKILL)
         time.sleep(0.1)
-        st2, dt_rec = cli.call_tool("app_status")
+        st2, dt_rec, _ = cli.call_tool("app_status")
         worker_pid_2 = st2["worker"]["pid"]
-        print(f"[12b/12] Crash Auto-Recovery ok={st2['ok']} | old_pid={worker_pid_1} -> new_pid={worker_pid_2} ({dt_rec:.1f}ms)")
-        assert st2["ok"] and worker_pid_2 != worker_pid_1
+        print(f"[14/14] Audit denied_entries={aud.get('count')} | Crash Auto-Recovery {worker_pid_1} -> {worker_pid_2} ({dt_rec:.1f}ms) | p50={st2['diagnostics'].get('p50Ms')}ms")
+        assert aud["ok"] and aud.get("count", 0) >= 4 and st2["ok"] and worker_pid_2 != worker_pid_1
 
-        print("\nALL 12/12 V3.0.0 LIVE VERIFICATION TESTS PASSED!")
+        print("\nALL 14/14 V3.2.0 LIVE VERIFICATION TESTS PASSED!")
     except Exception as e:
         print(f"\nTEST FAILED: {e}")
         sys.exit(1)

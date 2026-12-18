@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """
-gyzh-app-bridge v3.0.0: Low-Latency Modular macOS Automation MCP Server.
-Zero external Python dependencies (pure stdlib JSON-RPC 2.0 + concurrent dispatch).
+gyzh-app-bridge v3.2.0: Hardened, Modular, Concurrent macOS Automation MCP Server.
+Zero external Python dependencies.
 
-Modules:
-  - worker.py   : Persistent native Swift core (`gyzh-mac-core serve`) + crash auto-recovery
-  - cdp.py      : Zero-dependency RFC 6455 WebSocket CDP scanner & JS evaluator
-  - policy.py   : Per-app allowlist/blocklist, confirmation gates & sliding-window rate limiter
-  - compact.py  : Model-oriented compact @eN DSL view, pagination & incremental diff (~85-90% token reduction)
-  - recipe.py   : Declarative restricted-DSL JSON recipes (zero arbitrary code execution)
-  - re_engine.py: L4 interface reconnaissance & optional adapter validation
+Upgrades in v3.2.0:
+  - Worker: Dedicated stdout/stderr reader threads + Queue (no select+TextIOWrapper bug) + stderr ring + p50/p95 stats
+  - Concurrency: Global InputLease serializes write sequences while read calls execute in parallel
+  - Security: Defense-in-depth policy (Python + Swift bundleId sync), untargeted write rejection,
+    AppleScript body scanner, per-step/per-app rate limiter, failure circuit breaker, JSONL audit log (`app_audit_tail`)
+  - Declarative Recipes: Restricted DSL with SHA-256 tamper detection + confirm=True save gate
+  - Deep L2 AX: Monotonic epoch refs (@g1e1) + STALE_REF detection + AXIdentifier + Locators + allow_ambiguous=False default + ax_menu
+  - Protocol: MCP version negotiation (2024-11-05 / 2025-03-26 / 2025-06-18), ping, cancelled, isError, -32700, instructions
 """
 from concurrent.futures import ThreadPoolExecutor
 import importlib.util
@@ -26,8 +27,10 @@ SRC_DIR = os.path.dirname(os.path.abspath(__file__))
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+import audit
 import cdp
 import compact
+import lease as lease_mod
 import policy
 import re_engine
 import recipe as recipe_mod
@@ -36,35 +39,62 @@ from worker import CORE_BIN, LOGS_DIR, CoreWorker, logger
 ADAPTERS_DIR = os.path.join(ROOT_DIR, "adapters")
 RECIPES_DIR = os.path.join(ROOT_DIR, "recipes")
 POLICY_FILE = os.path.join(ROOT_DIR, "policy.json")
+AUDIT_FILE = os.path.join(LOGS_DIR, "audit.jsonl")
 
-WORKER = CoreWorker(CORE_BIN)
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+SERVER_INSTRUCTIONS = (
+    "Recommended low-latency workflow: app_probe -> app_inspect (compact @gNeM refs) -> "
+    "ax_find / click_ref / ax_set_value (L2 semantic, zero mouse hijack). "
+    "Use L1 adapters or declarative recipes (app_run_recipe) whenever available; fall back to L3 OCR/template match only when AX is sparse."
+)
+
 POLICY = policy.PolicyEngine(POLICY_FILE)
+WORKER = CoreWorker(CORE_BIN, policy_provider=POLICY.export_for_worker)
+LEASE = lease_mod.InputLeaseManager(default_wait_sec=10.0)
+AUDIT = audit.AuditLog(AUDIT_FILE)
 SNAPSHOTS = compact.SnapshotStore()
 STDOUT_LOCK = threading.Lock()
+CANCELLED_IDS = set()
+CANCEL_LOCK = threading.Lock()
+
+# mtime-cached adapter registry (no repeated exec_module on every call)
+_ADAPTER_CACHE = {}  # fname -> {"mtime": float, "entry": dict}
+_ADAPTER_LOCK = threading.Lock()
 
 
-# =============================================================================
-# L1 Hot-Loaded Adapter Registry
-# =============================================================================
-def load_adapters():
+def load_adapters(force_reload: bool = False):
     registry = {}
     if not os.path.isdir(ADAPTERS_DIR):
         return registry
-    for fname in sorted(os.listdir(ADAPTERS_DIR)):
-        if not fname.endswith(".py") or fname.startswith("_"):
-            continue
-        path = os.path.join(ADAPTERS_DIR, fname)
-        mod_name = f"gyzh_adapter_{fname[:-3]}"
-        try:
-            spec = importlib.util.spec_from_file_location(mod_name, path)
-            mod = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(mod)
-            meta = getattr(mod, "ADAPTER_META", None)
-            run_fn = getattr(mod, "run", None)
-            if isinstance(meta, dict) and callable(run_fn):
-                registry[meta["id"]] = {"meta": meta, "run": run_fn, "file": path}
-        except Exception as e:
-            registry[fname[:-3]] = {"error": str(e), "file": path}
+    with _ADAPTER_LOCK:
+        for fname in sorted(os.listdir(ADAPTERS_DIR)):
+            if not fname.endswith(".py") or fname.startswith("_"):
+                continue
+            path = os.path.join(ADAPTERS_DIR, fname)
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            cached = _ADAPTER_CACHE.get(fname)
+            if cached and not force_reload and cached["mtime"] == mtime:
+                entry = cached["entry"]
+            else:
+                mod_name = f"gyzh_adapter_{fname[:-3]}"
+                try:
+                    spec = importlib.util.spec_from_file_location(mod_name, path)
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    meta = getattr(mod, "ADAPTER_META", None)
+                    run_fn = getattr(mod, "run", None)
+                    if isinstance(meta, dict) and callable(run_fn):
+                        entry = {"meta": meta, "run": run_fn, "file": path}
+                    else:
+                        entry = {"error": "Missing ADAPTER_META or run()", "file": path}
+                except Exception as e:
+                    entry = {"error": str(e), "file": path}
+                _ADAPTER_CACHE[fname] = {"mtime": mtime, "entry": entry}
+            key = entry["meta"]["id"] if "meta" in entry else fname[:-3]
+            registry[key] = entry
     return registry
 
 
@@ -85,9 +115,9 @@ def match_adapter(app_query: str, bundle_id: str = ""):
 
 
 # =============================================================================
-# Non-Blocking Wait Helper (Yields Worker Lock Between Polls!)
+# Non-Blocking Wait Helper (Fixed disappear false-positive + cancellable)
 # =============================================================================
-def _wait_for_nonblocking(args: dict) -> dict:
+def _wait_for_nonblocking(args: dict, req_id=None) -> dict:
     match = str(args.get("match", ""))
     if not match:
         return {"ok": False, "error": "Missing match"}
@@ -101,15 +131,39 @@ def _wait_for_nonblocking(args: dict) -> dict:
     polls = 0
 
     while True:
+        with CANCEL_LOCK:
+            if req_id is not None and req_id in CANCELLED_IDS:
+                return {"ok": False, "code": "CANCELLED", "error": "wait_for cancelled by client"}
+
         polls += 1
+        # Prevent disappear false-positive if target app crashed or has no windows
+        if condition == "disappear" and app:
+            pr = WORKER.call("probe", {"app": app}, timeout=5.0)
+            if not pr.get("ok") or not pr.get("windows"):
+                return {
+                    "ok": False,
+                    "code": "TARGET_UNAVAILABLE",
+                    "error": f"Cannot verify disappear: target app '{app}' is not running or has no visible windows",
+                }
+
         found = None
         found_layer = ""
 
         if mode in ("auto", "ax") and app:
-            ax = WORKER.call("ax-find", {"app": app, "match": match, "role": args.get("role"), "topK": 1}, timeout=8.0)
+            ax = WORKER.call("ax-find", {
+                "app": app, "match": match,
+                "role": args.get("role"),
+                "identifier": args.get("identifier"),
+                "pathHint": args.get("path_hint"),
+                "topK": 1,
+            }, timeout=8.0)
             if ax.get("ok") and ax.get("candidates"):
-                found = ax["candidates"][0]
-                found_layer = "L2_AX"
+                c0 = ax["candidates"][0]
+                if args.get("require_enabled") and not c0.get("enabled", True):
+                    found = None
+                else:
+                    found = c0
+                    found_layer = "L2_AX"
 
         if found is None and mode in ("auto", "ocr"):
             ocr = WORKER.call("ocr", {
@@ -128,14 +182,66 @@ def _wait_for_nonblocking(args: dict) -> dict:
         if condition == "disappear" and found is None:
             return {"ok": True, "condition": "disappear", "polls": polls, "elapsedMs": elapsed_ms}
         if time.time() >= deadline:
-            return {"ok": False, "error": f"Timeout waiting for '{match}' to {condition}", "polls": polls, "elapsedMs": elapsed_ms}
+            return {"ok": False, "code": "TIMEOUT", "error": f"Timeout waiting for '{match}' to {condition}", "polls": polls, "elapsedMs": elapsed_ms}
         time.sleep(interval_ms / 1000.0)
+
+
+# =============================================================================
+# Structured Expectation Evaluator
+# =============================================================================
+def _get_json_path(obj, path: str):
+    cur = obj
+    for part in str(path).split("."):
+        if isinstance(cur, dict) and part in cur:
+            cur = cur[part]
+        elif isinstance(cur, list) and part.isdigit() and int(part) < len(cur):
+            cur = cur[int(part)]
+        else:
+            return None, False
+    return cur, True
+
+
+def check_expectation(expect: dict, step_result: dict) -> tuple:
+    if not isinstance(expect, dict) or not expect:
+        return True, None
+    # Structured form: {path, op, value}
+    if "path" in expect:
+        op = str(expect.get("op", "eq")).lower()
+        actual, exists = _get_json_path(step_result, expect["path"])
+        target = expect.get("value")
+        if op == "exists":
+            return (exists, None if exists else f"Expectation failed: path '{expect['path']}' does not exist")
+        if not exists:
+            return False, f"Expectation failed: path '{expect['path']}' missing in result"
+        if op == "eq":
+            ok = actual == target
+        elif op == "neq":
+            ok = actual != target
+        elif op == "contains":
+            ok = str(target) in str(actual)
+        elif op == "not_contains":
+            ok = str(target) not in str(actual)
+        elif op == "gt":
+            ok = float(actual) > float(target)
+        elif op == "lt":
+            ok = float(actual) < float(target)
+        else:
+            return False, f"Unknown expect op '{op}'"
+        return (True, None) if ok else (False, f"Expectation failed: {expect['path']} ({actual!r}) {op} {target!r}")
+
+    # Shorthand form: {contains / not_contains}
+    blob = json.dumps(step_result, ensure_ascii=False)
+    if "contains" in expect and str(expect["contains"]) not in blob:
+        return False, f"Expectation failed: result did not contain '{expect['contains']}'"
+    if "not_contains" in expect and str(expect["not_contains"]) in blob:
+        return False, f"Expectation failed: result unexpectedly contained '{expect['not_contains']}'"
+    return True, None
 
 
 # =============================================================================
 # Tool Implementations
 # =============================================================================
-def tool_app_status(_args):
+def tool_app_status(_args, _req_id=None):
     perms = WORKER.call("permissions")
     ping = WORKER.call("ping")
     front = WORKER.call("frontmost")
@@ -150,19 +256,27 @@ def tool_app_status(_args):
         for aid, e in load_adapters().items()
         if "meta" in e
     }
-    recipes = [{"id": r["id"], "app": r.get("app", ""), "steps": r.get("steps_count", 0)} for r in recipe_mod.list_recipes(RECIPES_DIR) if "error" not in r]
+    recipes = [
+        {"id": r["id"], "app": r.get("app", ""), "steps": r.get("steps_count", 0), "sha256_valid": r.get("sha256_valid")}
+        for r in recipe_mod.list_recipes(RECIPES_DIR)
+        if "error" not in r
+    ]
     return {
         "ok": True,
-        "version": "3.0.0",
+        "version": "3.2.0",
         "frontmost": front if front.get("ok") else None,
         "worker": ping,
+        "diagnostics": WORKER.diagnostics(),
+        "input_lease": LEASE.status(),
         "permissions": perms,
         "policy": {
             "mode": pol["mode"],
+            "allow_untargeted_write": pol["allow_untargeted_write"],
             "allow_code_compile": pol["allow_code_compile"],
-            "max_write_actions_per_minute": pol["max_write_actions_per_minute"],
+            "allow_trusted_recipe_steps": pol["allow_trusted_recipe_steps"],
+            "max_write_steps_per_minute": pol["max_write_steps_per_minute"],
             "blocked_apps_count": len(pol.get("blocked_apps") or []),
-            "allowed_apps_count": len(pol.get("allowed_apps") or []),
+            "blocked_bundle_ids_count": len(pol.get("blocked_bundle_ids") or []),
         },
         "l1_adapters": adapters,
         "declarative_recipes": recipes,
@@ -170,11 +284,13 @@ def tool_app_status(_args):
     }
 
 
-def tool_app_probe(args):
+def tool_app_probe(args, _req_id=None):
     app = args.get("app", "")
     if not app:
         return {"ok": False, "error": "Missing required parameter: app"}
     core_probe = WORKER.call("probe", {"app": app})
+    if core_probe.get("policy_denied"):
+        return core_probe
     bundle_id = core_probe.get("bundleId", "") if core_probe.get("ok") else ""
     aid, aentry = match_adapter(app, bundle_id)
 
@@ -219,7 +335,7 @@ def tool_app_probe(args):
     }
 
 
-def tool_app_inspect(args):
+def tool_app_inspect(args, _req_id=None):
     app = args.get("app")
     mode = args.get("mode", "auto")
     text_filter = args.get("filter")
@@ -228,6 +344,7 @@ def tool_app_inspect(args):
     use_diff = bool(args.get("diff", False))
     offset = int(args.get("offset", 0))
     limit = int(args.get("limit", 60))
+    session_id = str(args.get("session_id") or "default")
 
     if mode == "capture":
         save_path = args.get("save_path") or os.path.join(LOGS_DIR, f"cap_{int(time.time()*1000)}.png")
@@ -246,9 +363,12 @@ def tool_app_inspect(args):
             "role": args.get("role"),
             "assignRefs": True,
         })
+        if res.get("policy_denied"):
+            return res
         if res.get("ok") and (res.get("count", 0) > 0 or mode == "ax"):
             return compact.pack_inspect_response(
-                "L2_AX_TREE", res, app=app, compact=use_compact, diff=use_diff, offset=offset, limit=limit, store=SNAPSHOTS
+                "L2_AX_TREE", res, app=app, compact=use_compact, diff=use_diff,
+                offset=offset, limit=limit, store=SNAPSHOTS, session_id=session_id,
             )
 
     res = WORKER.call("ocr", {
@@ -259,12 +379,15 @@ def tool_app_inspect(args):
         "filter": text_filter,
         "savePath": args.get("save_path"),
     }, timeout=30.0)
+    if res.get("policy_denied"):
+        return res
     return compact.pack_inspect_response(
-        "L3_NPU_OCR", res, app=app or "screen", compact=use_compact, diff=use_diff, offset=offset, limit=limit, store=SNAPSHOTS
+        "L3_NPU_OCR", res, app=app or "screen", compact=use_compact, diff=use_diff,
+        offset=offset, limit=limit, store=SNAPSHOTS, session_id=session_id,
     )
 
 
-def tool_app_find_image(args):
+def _exec_find_image_core(args):
     tpl = args.get("template_path", "")
     if not tpl:
         return {"ok": False, "error": "Missing template_path"}
@@ -279,17 +402,31 @@ def tool_app_find_image(args):
             WORKER.call("focus", {"app": args["app"]})
             time.sleep(0.06)
         clk = WORKER.call("click", {
+            "app": args.get("app"),
             "x": res["cx"],
             "y": res["cy"],
             "button": args.get("button", "left"),
             "clicks": int(args.get("clicks", 1)),
-            "restoreCursor": bool(args.get("restore_cursor", False)),
+            "restoreCursor": bool(args.get("restore_cursor", True)),
         })
         res["click"] = clk
+        res["foregroundRequired"] = True
     return {"ok": res.get("ok", False), "layer": "L3_ACCELERATE_TEMPLATE", "data": res}
 
 
-def tool_app_act(args):
+def tool_app_find_image(args, _req_id=None):
+    if args.get("click"):
+        try:
+            with LEASE.hold(owner=f"find_image:{args.get('app','global')}") as ls:
+                r = _exec_find_image_core(args)
+                r["queueMs"] = ls["queue_ms"]
+                return r
+        except lease_mod.InputLeaseError as e:
+            return {"ok": False, "code": "BUSY", "error": str(e)}
+    return _exec_find_image_core(args)
+
+
+def _exec_act_unlocked(args, req_id=None):
     action = args.get("action", "click_text")
     app = args.get("app")
 
@@ -300,6 +437,7 @@ def tool_app_act(args):
         res = WORKER.call("ax-find", {
             "app": app,
             "match": str(args.get("match", "")),
+            "identifier": args.get("identifier"),
             "role": args.get("role"),
             "pathHint": args.get("path_hint"),
             "topK": int(args.get("top_k", 5)),
@@ -317,31 +455,37 @@ def tool_app_act(args):
                 "totalMatched": res.get("totalMatched", 0),
                 "candidates_view": "\n".join(lines),
                 "refs": [c["ref"] for c in res.get("candidates", [])],
+                "locators": [c.get("locator") for c in res.get("candidates", [])],
             }
         return res
 
     if action == "click_ref":
         ref = str(args.get("ref", ""))
         if not ref:
-            return {"ok": False, "error": "Missing ref (e.g. '@e1')"}
+            return {"ok": False, "error": "Missing ref (e.g. '@g1e1')"}
         return WORKER.call("ax-act-ref", {
             "ref": ref,
             "op": "press",
             "verify": bool(args.get("verify", True)),
-            "restoreCursor": bool(args.get("restore_cursor", False)),
+            "requireChange": bool(args.get("require_change", False)),
+            "restoreCursor": bool(args.get("restore_cursor", True)),
         })
+
+    if action == "ax_menu":
+        return WORKER.call("ax-menu", {"app": app, "menuPath": args.get("menu_path") or []})
 
     if action == "click_xy":
         if app and args.get("focus", False):
             WORKER.call("focus", {"app": app})
             time.sleep(0.05)
         return WORKER.call("click", {
+            "app": app,
             "x": float(args["x"]),
             "y": float(args["y"]),
             "button": args.get("button", "left"),
             "clicks": int(args.get("clicks", 1)),
             "modifiers": args.get("modifiers") or [],
-            "restoreCursor": bool(args.get("restore_cursor", False)),
+            "restoreCursor": bool(args.get("restore_cursor", True)),
         })
 
     if action == "drag":
@@ -349,6 +493,7 @@ def tool_app_act(args):
             WORKER.call("focus", {"app": app})
             time.sleep(0.05)
         return WORKER.call("drag", {
+            "app": app,
             "x1": float(args["x1"]), "y1": float(args["y1"]),
             "x2": float(args["x2"]), "y2": float(args["y2"]),
             "steps": int(args.get("steps", 16)),
@@ -359,7 +504,7 @@ def tool_app_act(args):
         if app:
             WORKER.call("focus", {"app": app})
             time.sleep(0.04)
-        p = {"dy": int(args.get("dy", -300)), "dx": int(args.get("dx", 0))}
+        p = {"app": app, "dy": int(args.get("dy", -300)), "dx": int(args.get("dx", 0)), "unit": args.get("unit", "pixel")}
         if "x" in args and "y" in args:
             p["x"] = float(args["x"]); p["y"] = float(args["y"])
         return WORKER.call("scroll", p)
@@ -371,10 +516,12 @@ def tool_app_act(args):
                 "op": "set_value",
                 "text": str(args.get("text", "")),
                 "verify": bool(args.get("verify", True)),
+                "requireChange": bool(args.get("require_change", False)),
             })
         return WORKER.call("ax-set-value", {
             "app": app,
             "match": args.get("match", ""),
+            "identifier": args.get("identifier"),
             "role": args.get("role", "AXTextField"),
             "pathHint": args.get("path_hint"),
             "text": str(args.get("text", "")),
@@ -387,6 +534,7 @@ def tool_app_act(args):
             WORKER.call("focus", {"app": app})
             time.sleep(0.06)
         return WORKER.call("type", {
+            "app": app,
             "text": str(args.get("text", "")),
             "enter": bool(args.get("enter", False)),
             "forcePaste": bool(args.get("force_paste", False)),
@@ -396,33 +544,35 @@ def tool_app_act(args):
         if app:
             WORKER.call("focus", {"app": app})
             time.sleep(0.05)
-        return WORKER.call("hotkey", {"keys": str(args.get("keys", ""))})
+        return WORKER.call("hotkey", {"app": app, "keys": str(args.get("keys", ""))})
 
     if action == "wait_for":
-        return _wait_for_nonblocking(args)
+        return _wait_for_nonblocking(args, req_id=req_id)
 
     if action == "click_image":
-        return tool_app_find_image({**args, "click": True})
+        return _exec_find_image_core({**args, "click": True})
 
     if action == "click_text":
         match = str(args.get("match", ""))
-        if not match:
-            return {"ok": False, "error": "Missing match"}
+        if not match and not args.get("identifier"):
+            return {"ok": False, "error": "Missing match or identifier"}
         prefer = args.get("mode", "auto")
         if prefer in ("auto", "ax") and app:
             ax_res = WORKER.call("ax-press", {
                 "app": app,
                 "match": match,
+                "identifier": args.get("identifier"),
                 "role": args.get("role"),
                 "pathHint": args.get("path_hint"),
-                "allowAmbiguous": bool(args.get("allow_ambiguous", True)),
+                "allowAmbiguous": bool(args.get("allow_ambiguous", False)),
                 "verify": bool(args.get("verify", True)),
-                "restoreCursor": bool(args.get("restore_cursor", False)),
+                "requireChange": bool(args.get("require_change", False)),
+                "restoreCursor": bool(args.get("restore_cursor", True)),
             })
             if ax_res.get("ok"):
                 return {"ok": True, "layer": "L2_AX_SEMANTIC", "result": ax_res}
-            if ax_res.get("ambiguous"):
-                return {"ok": False, "layer": "L2_AX_AMBIGUOUS", **ax_res}
+            if ax_res.get("ambiguous") or ax_res.get("policy_denied"):
+                return {"ok": False, "layer": "L2_AX_SEMANTIC", **ax_res}
         ocr_res = WORKER.call("ocr", {
             "app": app,
             "windowTitle": args.get("window_title"),
@@ -439,21 +589,37 @@ def tool_app_act(args):
             WORKER.call("focus", {"app": app})
             time.sleep(0.06)
         clk = WORKER.call("click", {
+            "app": app,
             "x": hit["cx"], "y": hit["cy"],
             "button": args.get("button", "left"),
             "clicks": int(args.get("clicks", 1)),
-            "restoreCursor": bool(args.get("restore_cursor", False)),
+            "restoreCursor": bool(args.get("restore_cursor", True)),
         })
-        return {"ok": clk.get("ok", False), "layer": "L3_NPU_OCR_CLICK", "matched": hit, "click": clk}
+        return {"ok": clk.get("ok", False), "layer": "L3_NPU_OCR_CLICK", "foregroundRequired": True, "matched": hit, "click": clk}
 
     return {"ok": False, "error": f"Unknown action: {action}"}
 
 
-def tool_app_adapter_call(args):
+def tool_app_act(args, req_id=None):
+    action = args.get("action", "click_text")
+    if action in ("ax_find", "wait_for"):
+        return _exec_act_unlocked(args, req_id=req_id)
+    try:
+        with LEASE.hold(owner=f"act:{action}:{args.get('app') or args.get('ref') or 'x'}") as ls:
+            res = _exec_act_unlocked(args, req_id=req_id)
+            res["queueMs"] = ls["queue_ms"]
+            if args.get("app") and not res.get("policy_denied") and not res.get("ambiguous"):
+                POLICY.record_outcome(args["app"], bool(res.get("ok")))
+            return res
+    except lease_mod.InputLeaseError as e:
+        return {"ok": False, "code": "BUSY", "error": str(e)}
+
+
+def tool_app_adapter_call(args, _req_id=None):
     adapter_id = args.get("adapter", "")
     action = args.get("action", "")
     params = args.get("params") or {}
-    adapters = load_adapters()
+    adapters = load_adapters(force_reload=bool(args.get("reload", False)))
     entry = adapters.get(adapter_id)
     if not entry or "run" not in entry:
         return {"ok": False, "error": f"Adapter not found: {adapter_id}", "available": list(adapters.keys())}
@@ -472,21 +638,24 @@ def tool_app_adapter_call(args):
         return {"ok": False, "error": str(e)}
 
 
-def tool_app_cdp_probe(args):
+def tool_app_cdp_probe(args, _req_id=None):
     ports = args.get("ports")
     ports = [int(p) for p in ports] if isinstance(ports, list) and ports else None
     found = cdp.scan_cdp_ports(ports)
     return {"ok": True, "count": len(found), "endpoints": found}
 
 
-def tool_app_cdp_eval(args):
+def tool_app_cdp_eval(args, _req_id=None):
     return cdp.eval_cdp(args)
 
 
-def tool_app_applescript(args):
+def tool_app_applescript(args, _req_id=None):
     script = args.get("script", "")
     if not script:
         return {"ok": False, "error": "Missing script"}
+    ok_s, err_s = POLICY.check_script_body(script)
+    if not ok_s:
+        return {"ok": False, "policy_denied": True, "error": err_s}
     lang = (args.get("language") or "applescript").lower()
     timeout = float(args.get("timeout_sec", 10.0))
     cmd = ["/usr/bin/osascript"]
@@ -508,120 +677,160 @@ def tool_app_applescript(args):
         return {"ok": False, "layer": "L1_APPLESCRIPT", "error": str(e)}
 
 
-def _check_expectation(expect: dict, step_result: dict) -> tuple:
-    if not isinstance(expect, dict) or not expect:
-        return True, None
-    blob = json.dumps(step_result, ensure_ascii=False)
-    if "contains" in expect and str(expect["contains"]) not in blob:
-        return False, f"Expectation failed: result did not contain '{expect['contains']}'"
-    if "not_contains" in expect and str(expect["not_contains"]) in blob:
-        return False, f"Expectation failed: result unexpectedly contained '{expect['not_contains']}'"
-    return True, None
-
-
-def tool_app_batch(args):
-    steps = args.get("steps") or []
-    stop_on_error = bool(args.get("stop_on_error", True))
-    restore_focus = bool(args.get("restore_focus", False))
-    default_app = args.get("app")
-    if not isinstance(steps, list) or not steps:
-        return {"ok": False, "error": "Missing non-empty steps array"}
-
-    prev_front = WORKER.call("frontmost") if restore_focus else None
-    t_all = time.time()
+def _run_batch_steps(steps: list, default_app: str, on_error: str, req_id=None):
     results = []
     all_ok = True
     failure_snapshot = None
 
-    try:
-        for idx, step in enumerate(steps):
-            if not isinstance(step, dict):
-                results.append({"step": idx, "ok": False, "error": "Invalid step object"})
-                all_ok = False
-                if stop_on_error:
-                    break
-                continue
-            t0 = time.time()
-            st = dict(step)
-            if default_app and "app" not in st:
-                st["app"] = default_app
-            act = st.get("action", "")
+    for idx, step in enumerate(steps):
+        if not isinstance(step, dict):
+            results.append({"step": idx, "ok": False, "error": "Invalid step object"})
+            all_ok = False
+            if on_error in ("stop", "rollback"):
+                break
+            continue
+        t0 = time.time()
+        st = dict(step)
+        if default_app and "app" not in st:
+            st["app"] = default_app
+        act = st.get("action", "")
+        step_app = st.get("app") or st.get("adapter") or ""
+        is_step_write = act not in ("sleep_ms", "inspect", "wait_for", "ax_find")
+        if act == "adapter" and policy.is_readonly_adapter_action(st.get("adapter_action") or st.get("method", "")):
+            is_step_write = False
 
-            # Enforce per-step security policy
-            ok_pol, err_pol = POLICY.check_app(st.get("app", ""), is_write=(act not in ("sleep_ms", "inspect", "wait_for", "ax_find")))
-            if not ok_pol:
-                r = {"ok": False, "error": err_pol}
-            elif act == "sleep_ms":
-                ms = max(0, int(st.get("ms", 100)))
-                time.sleep(ms / 1000.0)
-                r = {"ok": True, "sleptMs": ms}
-            elif act == "inspect":
-                r = tool_app_inspect(st)
-            elif act == "adapter":
-                ad_args = {
-                    "adapter": st.get("adapter", ""),
-                    "action": st.get("adapter_action") or st.get("method", ""),
-                    "params": st.get("params") or {},
-                }
-                ok_t, err_t = POLICY.check_tool("app_adapter_call", ad_args)
-                r = tool_app_adapter_call(ad_args) if ok_t else {"ok": False, "error": err_t}
-            elif act == "cdp_eval":
-                ok_t, err_t = POLICY.check_tool("app_cdp_eval", st)
-                r = tool_app_cdp_eval(st) if ok_t else {"ok": False, "error": err_t}
-            elif act == "applescript":
-                ok_t, err_t = POLICY.check_tool("app_applescript", st)
-                r = tool_app_applescript(st) if ok_t else {"ok": False, "error": err_t}
-            else:
-                r = tool_app_act(st)
+        ok_pol, err_pol = POLICY.check_app(step_app, is_write=is_step_write)
+        if ok_pol and is_step_write:
+            ok_pol, err_pol = POLICY.check_step_write_target(act, st)
+        if ok_pol and is_step_write:
+            ok_pol, err_pol = POLICY.check_rate_limit(is_write=True, app_key=step_app, cost=1)
 
-            if r.get("ok") and st.get("expect"):
-                exp_ok, exp_err = _check_expectation(st["expect"], r)
-                if not exp_ok:
-                    r = {**r, "ok": False, "error": exp_err}
+        if not ok_pol:
+            r = {"ok": False, "policy_denied": True, "error": err_pol}
+        elif act == "sleep_ms":
+            ms = max(0, int(st.get("ms", 100)))
+            time.sleep(ms / 1000.0)
+            r = {"ok": True, "sleptMs": ms}
+        elif act == "inspect":
+            r = tool_app_inspect(st)
+        elif act == "adapter":
+            ad_args = {
+                "adapter": st.get("adapter", ""),
+                "action": st.get("adapter_action") or st.get("method", ""),
+                "params": st.get("params") or {},
+            }
+            ok_t, err_t = POLICY.check_tool("app_adapter_call", ad_args)
+            r = tool_app_adapter_call(ad_args) if ok_t else {"ok": False, "policy_denied": True, "error": err_t}
+        elif act == "cdp_eval":
+            ok_t, err_t = POLICY.check_tool("app_cdp_eval", st)
+            r = tool_app_cdp_eval(st) if ok_t else {"ok": False, "policy_denied": True, "error": err_t}
+        elif act == "applescript":
+            ok_t, err_t = POLICY.check_tool("app_applescript", st)
+            r = tool_app_applescript(st) if ok_t else {"ok": False, "policy_denied": True, "error": err_t}
+        else:
+            r = _exec_act_unlocked(st, req_id=req_id)
 
-            entry = {"step": idx, "action": act, "elapsedMs": round((time.time() - t0) * 1000, 1), "result": r}
-            results.append(entry)
-            if not r.get("ok"):
-                all_ok = False
-                if stop_on_error:
-                    if st.get("app"):
-                        failure_snapshot = tool_app_inspect({"app": st["app"], "mode": "auto", "compact": True, "limit": 20})
-                    break
-    finally:
-        if restore_focus and prev_front and prev_front.get("ok") and prev_front.get("name"):
-            WORKER.call("focus", {"app": prev_front["name"]})
+        if r.get("ok") and st.get("expect"):
+            exp_ok, exp_err = check_expectation(st["expect"], r)
+            if not exp_ok:
+                r = {**r, "ok": False, "error": exp_err}
 
-    out = {
-        "ok": all_ok,
-        "completed": len(results),
-        "total": len(steps),
-        "elapsedMs": round((time.time() - t_all) * 1000, 1),
-        "focus_restored": bool(restore_focus and prev_front and prev_front.get("ok")),
-        "steps": results,
-    }
-    if failure_snapshot is not None:
-        out["failure_snapshot"] = failure_snapshot
-    return out
+        entry = {"step": idx, "action": act, "elapsedMs": round((time.time() - t0) * 1000, 1), "result": r}
+        results.append(entry)
+        if step_app and not r.get("policy_denied"):
+            POLICY.record_outcome(step_app, bool(r.get("ok")))
+        if not r.get("ok"):
+            all_ok = False
+            if on_error in ("stop", "rollback"):
+                if st.get("app"):
+                    failure_snapshot = tool_app_inspect({"app": st["app"], "mode": "auto", "compact": True, "limit": 20})
+                break
+
+    return all_ok, results, failure_snapshot
 
 
-def tool_app_list_recipes(_args):
+def tool_app_batch(args, req_id=None):
+    steps = args.get("steps") or []
+    on_error = str(args.get("on_error") or ("stop" if args.get("stop_on_error", True) else "continue")).lower()
+    restore_focus = bool(args.get("restore_focus", False))
+    rollback_steps = args.get("rollback_steps") or []
+    default_app = args.get("app") or ""
+    if not isinstance(steps, list) or not steps:
+        return {"ok": False, "error": "Missing non-empty steps array"}
+
+    needs_lease = any(
+        isinstance(s, dict) and s.get("action") not in ("sleep_ms", "inspect", "wait_for", "ax_find")
+        and not (s.get("action") == "adapter" and policy.is_readonly_adapter_action(s.get("adapter_action") or s.get("method", "")))
+        for s in steps
+    )
+
+    def _run_inner(queue_ms=0.0):
+        prev_front = WORKER.call("frontmost") if restore_focus else None
+        t_all = time.time()
+        rollback_results = None
+        try:
+            all_ok, results, failure_snapshot = _run_batch_steps(steps, default_app, on_error, req_id=req_id)
+            if not all_ok and on_error == "rollback" and rollback_steps:
+                _, rollback_results, _ = _run_batch_steps(rollback_steps, default_app, "continue", req_id=req_id)
+        finally:
+            if restore_focus and prev_front and prev_front.get("ok") and prev_front.get("name"):
+                WORKER.call("focus", {"app": prev_front["name"]})
+
+        out = {
+            "ok": all_ok,
+            "completed": len(results),
+            "total": len(steps),
+            "elapsedMs": round((time.time() - t_all) * 1000, 1),
+            "queueMs": queue_ms,
+            "focus_restored": bool(restore_focus and prev_front and prev_front.get("ok")),
+            "steps": results,
+        }
+        if failure_snapshot is not None:
+            out["failure_snapshot"] = failure_snapshot
+        if rollback_results is not None:
+            out["rollback_steps"] = rollback_results
+        return out
+
+    if needs_lease:
+        try:
+            with LEASE.hold(owner=f"batch:{default_app or 'multi'}") as ls:
+                return _run_inner(queue_ms=ls["queue_ms"])
+        except lease_mod.InputLeaseError as e:
+            return {"ok": False, "code": "BUSY", "error": str(e)}
+    return _run_inner(queue_ms=0.0)
+
+
+def tool_app_list_recipes(_args, _req_id=None):
     return {"ok": True, "recipes_dir": RECIPES_DIR, "recipes": recipe_mod.list_recipes(RECIPES_DIR)}
 
 
-def tool_app_save_recipe(args):
+def tool_app_save_recipe(args, _req_id=None):
     rec = args.get("recipe")
     if not isinstance(rec, dict):
         return {"ok": False, "error": "Missing 'recipe' JSON object"}
-    return recipe_mod.save_recipe(RECIPES_DIR, rec, overwrite=bool(args.get("overwrite", False)))
+    return recipe_mod.save_recipe(
+        RECIPES_DIR,
+        rec,
+        overwrite=bool(args.get("overwrite", False)),
+        policy_cfg=POLICY.load(),
+        is_readonly_adapter_fn=policy.is_readonly_adapter_action,
+    )
 
 
-def tool_app_run_recipe(args):
+def tool_app_run_recipe(args, req_id=None):
     rid = args.get("recipe_id", "")
     params = args.get("params") or {}
-    return recipe_mod.run_recipe(RECIPES_DIR, rid, params, tool_app_batch)
+    return recipe_mod.run_recipe(
+        RECIPES_DIR,
+        rid,
+        params,
+        lambda payload: tool_app_batch(payload, req_id=req_id),
+        policy_cfg=POLICY.load(),
+        is_readonly_adapter_fn=policy.is_readonly_adapter_action,
+    )
 
 
-def tool_app_reverse_analyze(args):
+def tool_app_reverse_analyze(args, _req_id=None):
     app = args.get("app", "")
     if not app:
         return {"ok": False, "error": "Missing required parameter: app"}
@@ -632,14 +841,14 @@ def tool_app_reverse_analyze(args):
     return re_engine.analyze_app(core_probe, deep=deep)
 
 
-def tool_app_compile_adapter(args):
+def tool_app_compile_adapter(args, _req_id=None):
     adapter_id = args.get("adapter_id", "")
     code = args.get("code", "")
     overwrite = bool(args.get("overwrite", False))
     res = re_engine.compile_and_register_adapter(ADAPTERS_DIR, adapter_id, code, overwrite=overwrite)
     if not res.get("ok"):
         return res
-    loaded = load_adapters()
+    loaded = load_adapters(force_reload=True)
     entry = loaded.get(adapter_id)
     if not entry or "meta" not in entry:
         return {"ok": False, "error": f"Compiled file failed hot-load: {entry}", "path": res["path"]}
@@ -652,40 +861,49 @@ def tool_app_compile_adapter(args):
     }
 
 
-def tool_app_register_hint(_args):
+def tool_app_audit_tail(args, _req_id=None):
+    n = int(args.get("n", 20))
+    tool_filter = args.get("tool")
+    only_denied = bool(args.get("only_denied", False))
+    entries = AUDIT.tail(n=n, tool_filter=tool_filter, only_denied=only_denied)
+    return {"ok": True, "audit_file": AUDIT_FILE, "count": len(entries), "entries": entries}
+
+
+def tool_app_register_hint(_args, _req_id=None):
     return {
         "ok": True,
-        "preferred_safe_path": "Use app_save_recipe + app_run_recipe (declarative JSON DSL in recipes/, zero arbitrary code execution).",
+        "preferred_safe_path": "Use app_save_recipe (confirm=True) + app_run_recipe (SHA-256 verified declarative DSL).",
         "recipes_dir": RECIPES_DIR,
         "adapters_dir": ADAPTERS_DIR,
         "policy_file": POLICY_FILE,
-        "example_adapter": os.path.join(ADAPTERS_DIR, "clash_verge.py"),
+        "audit_file": AUDIT_FILE,
     }
 
 
 TOOLS = [
     {
         "name": "app_status",
-        "description": "Check frontmost app, permissions, persistent Swift worker health, active security policy, hot-loaded L1 adapters, declarative recipes, and running apps.",
+        "description": "Check frontmost app, displays, permissions, persistent worker health & p50/p95 latency, stderr diagnostics, active input lease, security policy, L1 adapters, recipes, and running apps.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "app_probe",
-        "description": "4-layer smart router probe for any macOS app; automatically includes L4 recon hints when no direct L1 interface is exposed.",
+        "description": "4-layer smart router probe for any macOS app; automatically attaches L4 recon hints when no direct L1 interface is exposed.",
         "inputSchema": {
             "type": "object",
-            "properties": {"app": {"type": "string", "description": "App name, bundle ID, or PID"}},
+            "properties": {"app": {"type": "string"}},
             "required": ["app"],
         },
     },
     {
         "name": "app_inspect",
-        "description": "Inspect UI via deep L2 AX semantic snapshot (@eN refs + composite subtree text) or warm L3 NPU OCR. Defaults to compact=True (~85-90% fewer tokens), supports pagination (offset/limit), interactive_only, and incremental diff=True.",
+        "description": "Inspect UI via deep L2 AX semantic snapshot (@gNeM refs + composite subtree text + AXIdentifier) or warm L3 NPU OCR. Defaults to compact=True (~89% fewer tokens), supports pagination, interactive_only, and session-isolated incremental diff=True.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "app": {"type": "string"},
                 "window_title": {"type": "string"},
+                "session_id": {"type": "string", "default": "default"},
                 "mode": {"type": "string", "enum": ["auto", "ax", "ocr", "capture"], "default": "auto"},
                 "compact": {"type": "boolean", "default": True},
                 "diff": {"type": "boolean", "default": False},
@@ -705,26 +923,30 @@ TOOLS = [
     },
     {
         "name": "app_act",
-        "description": "Execute semantic or visual action: ax_find (Top-K scored candidates with @eN refs), click_ref (2ms handle press + verify), click_text (disambiguated L2 AX -> L3 OCR), ax_set_value (no-clipboard write + verify), click_xy, click_image, type, hotkey, scroll, drag, focus, wait_for (non-blocking).",
+        "description": "Execute semantic or visual action: ax_find (Top-K scored @gNeM refs & locators), click_ref (with STALE_REF check & verification), ax_menu (menu bar path), click_text (allow_ambiguous=False default), ax_set_value, click_xy (restore_cursor=True default), click_image, type, hotkey, scroll, drag, focus, wait_for.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["ax_find", "click_ref", "click_text", "click_xy", "click_image", "ax_set_value", "type", "hotkey", "scroll", "drag", "focus", "wait_for"],
+                    "enum": ["ax_find", "click_ref", "ax_menu", "click_text", "click_xy", "click_image", "ax_set_value", "type", "hotkey", "scroll", "drag", "focus", "wait_for"],
                 },
                 "app": {"type": "string"},
                 "window_title": {"type": "string"},
-                "ref": {"type": "string", "description": "Cached AX handle from app_inspect or ax_find (e.g. '@e1')"},
+                "ref": {"type": "string"},
+                "menu_path": {"type": "array", "items": {"type": "string"}},
                 "match": {"type": "string"},
+                "identifier": {"type": "string"},
                 "role": {"type": "string"},
-                "path_hint": {"type": "string", "description": "Ancestor path substring to disambiguate AX matches"},
+                "path_hint": {"type": "string"},
                 "top_k": {"type": "integer", "default": 5},
-                "allow_ambiguous": {"type": "boolean", "default": True},
+                "allow_ambiguous": {"type": "boolean", "default": False},
                 "verify": {"type": "boolean", "default": True},
-                "restore_cursor": {"type": "boolean", "default": False},
+                "require_change": {"type": "boolean", "default": False},
+                "restore_cursor": {"type": "boolean", "default": True},
                 "mode": {"type": "string", "enum": ["auto", "ax", "ocr"]},
                 "condition": {"type": "string", "enum": ["appear", "disappear"]},
+                "require_enabled": {"type": "boolean", "default": False},
                 "timeout_ms": {"type": "integer"},
                 "interval_ms": {"type": "integer"},
                 "template_path": {"type": "string"},
@@ -733,7 +955,7 @@ TOOLS = [
                 "x1": {"type": "number"}, "y1": {"type": "number"},
                 "x2": {"type": "number"}, "y2": {"type": "number"},
                 "steps": {"type": "integer"}, "duration_ms": {"type": "integer"},
-                "dy": {"type": "integer"}, "dx": {"type": "integer"},
+                "dy": {"type": "integer"}, "dx": {"type": "integer"}, "unit": {"type": "string", "enum": ["pixel", "line"]},
                 "button": {"type": "string", "enum": ["left", "right", "middle"]},
                 "clicks": {"type": "integer"},
                 "modifiers": {"type": "array", "items": {"type": "string"}},
@@ -749,14 +971,16 @@ TOOLS = [
     },
     {
         "name": "app_batch",
-        "description": "Execute a multi-step combo in a single RPC with optional restore_focus, per-step expect assertions, and compact failure snapshot.",
+        "description": "Execute a leased atomic multi-step combo with restore_focus, structured expect assertions ({path, op, value}), on_error=stop|continue|rollback, and compact failure snapshot.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "app": {"type": "string"},
+                "on_error": {"type": "string", "enum": ["stop", "continue", "rollback"], "default": "stop"},
                 "stop_on_error": {"type": "boolean", "default": True},
                 "restore_focus": {"type": "boolean", "default": False},
                 "steps": {"type": "array", "items": {"type": "object"}},
+                "rollback_steps": {"type": "array", "items": {"type": "object"}},
             },
             "required": ["steps"],
         },
@@ -772,7 +996,7 @@ TOOLS = [
                 "template_path": {"type": "string"},
                 "threshold": {"type": "number", "default": 0.85},
                 "click": {"type": "boolean", "default": False},
-                "restore_cursor": {"type": "boolean", "default": False},
+                "restore_cursor": {"type": "boolean", "default": True},
                 "button": {"type": "string", "enum": ["left", "right", "middle"]},
                 "clicks": {"type": "integer", "default": 1},
             },
@@ -781,13 +1005,14 @@ TOOLS = [
     },
     {
         "name": "app_adapter_call",
-        "description": "Invoke a hot-loaded L1 native adapter directly.",
+        "description": "Invoke an mtime-cached L1 adapter directly.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "adapter": {"type": "string"},
                 "action": {"type": "string"},
                 "params": {"type": "object"},
+                "reload": {"type": "boolean", "default": False},
             },
             "required": ["adapter", "action"],
         },
@@ -815,7 +1040,7 @@ TOOLS = [
     },
     {
         "name": "app_applescript",
-        "description": "Execute macOS AppleScript or JXA.",
+        "description": "Execute macOS AppleScript or JXA (scanned against blocked sensitive apps).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -828,24 +1053,25 @@ TOOLS = [
     },
     {
         "name": "app_list_recipes",
-        "description": "List all saved declarative JSON automation recipes in recipes/ (safe restricted DSL, zero arbitrary code).",
+        "description": "List all saved SHA-256 verified declarative JSON automation recipes in recipes/.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "app_save_recipe",
-        "description": "Validate and save a reusable declarative JSON recipe into recipes/ (preferred over arbitrary code compilation).",
+        "description": "Validate, SHA-256 sign, and save a declarative restricted-DSL JSON recipe into recipes/ (requires confirm=True).",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "recipe": {"type": "object", "description": "{id, app, description, params, restore_focus, steps}"},
+                "recipe": {"type": "object"},
                 "overwrite": {"type": "boolean", "default": False},
+                "confirm": {"type": "boolean", "default": False},
             },
-            "required": ["recipe"],
+            "required": ["recipe", "confirm"],
         },
     },
     {
         "name": "app_run_recipe",
-        "description": "Execute a saved declarative JSON recipe with parameter interpolation and security policy enforcement.",
+        "description": "Verify SHA-256 integrity and execute a saved declarative JSON recipe under InputLease & security policy.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -857,7 +1083,7 @@ TOOLS = [
     },
     {
         "name": "app_reverse_analyze",
-        "description": "L4 interface reconnaissance: inspects open localhost ports, Unix sockets, SQLite DBs, URL schemes, framework stack, XPC, and (deep=True) binary flags.",
+        "description": "L4 passive interface reconnaissance: open localhost ports, Unix sockets, SQLite DBs, URL schemes, framework stack, XPC & binary flags.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -869,7 +1095,7 @@ TOOLS = [
     },
     {
         "name": "app_compile_adapter",
-        "description": "Opt-in policy-gated Python L1 adapter compiler (disabled by default; enable via policy.json allow_code_compile=true or GYZH_ALLOW_CODE_COMPILE=1).",
+        "description": "Opt-in policy-gated Python L1 adapter compiler (disabled by default; enable via policy.json allow_code_compile=true).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -881,8 +1107,20 @@ TOOLS = [
         },
     },
     {
+        "name": "app_audit_tail",
+        "description": "Read recent structured JSONL audit log entries from logs/audit.jsonl for replay and accountability.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "n": {"type": "integer", "default": 20},
+                "tool": {"type": "string"},
+                "only_denied": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
         "name": "app_register_hint",
-        "description": "Return declarative recipe and adapter authoring guidelines plus active policy path.",
+        "description": "Return declarative recipe, policy, and audit paths.",
         "inputSchema": {"type": "object", "properties": {}},
     },
 ]
@@ -903,6 +1141,7 @@ HANDLERS = {
     "app_run_recipe": tool_app_run_recipe,
     "app_reverse_analyze": tool_app_reverse_analyze,
     "app_compile_adapter": tool_app_compile_adapter,
+    "app_audit_tail": tool_app_audit_tail,
     "app_register_hint": tool_app_register_hint,
 }
 
@@ -922,14 +1161,28 @@ def _handle_request(req: dict):
     if method == "notifications/initialized":
         return
 
+    if method == "notifications/cancelled":
+        cid = params.get("requestId")
+        if cid is not None:
+            with CANCEL_LOCK:
+                CANCELLED_IDS.add(cid)
+        return
+
+    if method == "ping":
+        send_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        return
+
     if method == "initialize":
+        client_ver = str(params.get("protocolVersion") or "2024-11-05")
+        negotiated = client_ver if client_ver in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
         send_msg({
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "gyzh-app-bridge", "version": "3.0.0"},
+                "protocolVersion": negotiated,
+                "capabilities": {"tools": {"listChanged": False}},
+                "serverInfo": {"name": "gyzh-app-bridge", "version": "3.2.0"},
+                "instructions": SERVER_INSTRUCTIONS,
             },
         })
         return
@@ -944,39 +1197,66 @@ def _handle_request(req: dict):
         fn = HANDLERS.get(name)
         t0 = time.time()
         if not fn:
+            err_body = {"ok": False, "error": f"Unknown tool: {name}"}
+            AUDIT.record(name, arguments, "error", False, 0.0, result_summary=err_body)
             send_msg({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": f"Unknown tool: {name}"})}], "isError": True},
+                "result": {"content": [{"type": "text", "text": json.dumps(err_body)}], "isError": True},
             })
             return
 
         ok_pol, err_pol = POLICY.check_tool(name, arguments)
         if not ok_pol:
+            dt = round((time.time() - t0) * 1000, 1)
+            deny_body = {"ok": False, "policy_denied": True, "error": err_pol}
             logger.warning("POLICY_DENY tool=%s app=%s reason=%s", name, arguments.get("app", "-"), err_pol)
+            AUDIT.record(name, arguments, "deny", False, dt, result_summary={"error": err_pol})
             send_msg({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "policy_denied": True, "error": err_pol}, ensure_ascii=False)}]},
+                "result": {"content": [{"type": "text", "text": json.dumps(deny_body, ensure_ascii=False)}], "isError": True},
             })
             return
 
         try:
-            res = fn(arguments)
+            res = fn(arguments, req_id)
             dt = round((time.time() - t0) * 1000, 1)
-            logger.info("tool=%s ok=%s ms=%s app=%s", name, res.get("ok"), dt, arguments.get("app", "-"))
+            if isinstance(res, dict):
+                res.setdefault("toolMs", dt)
+            ok_flag = bool(res.get("ok")) if isinstance(res, dict) else False
+            decision = "deny" if (isinstance(res, dict) and res.get("policy_denied")) else ("allow" if ok_flag else "error")
+            AUDIT.record(
+                name,
+                arguments,
+                decision,
+                ok_flag,
+                dt,
+                session_id=str(arguments.get("session_id") or "default"),
+                result_summary={"layer": res.get("layer"), "code": res.get("code"), "error": res.get("error")} if isinstance(res, dict) else None,
+            )
+            logger.info("tool=%s ok=%s ms=%s app=%s", name, ok_flag, dt, arguments.get("app", "-"))
             send_msg({
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}]},
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}],
+                    "isError": not ok_flag,
+                },
             })
         except Exception as e:
+            dt = round((time.time() - t0) * 1000, 1)
             logger.exception("tool=%s failed: %s", name, e)
+            AUDIT.record(name, arguments, "error", False, dt, result_summary={"error": str(e)})
             send_msg({
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {"content": [{"type": "text", "text": json.dumps({"ok": False, "error": str(e)})}], "isError": True},
             })
+        finally:
+            if req_id is not None:
+                with CANCEL_LOCK:
+                    CANCELLED_IDS.discard(req_id)
         return
 
     if req_id is not None:
@@ -985,7 +1265,7 @@ def _handle_request(req: dict):
 
 def main():
     threading.Thread(target=WORKER.ensure_started, daemon=True).start()
-    pool = ThreadPoolExecutor(max_workers=6)
+    pool = ThreadPoolExecutor(max_workers=8)
     futures = []
     try:
         for raw in sys.stdin:
@@ -994,7 +1274,8 @@ def main():
                 continue
             try:
                 req = json.loads(raw)
-            except Exception:
+            except Exception as e:
+                send_msg({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {e}"}})
                 continue
             futures = [f for f in futures if not f.done()]
             futures.append(pool.submit(_handle_request, req))

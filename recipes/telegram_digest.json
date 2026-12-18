@@ -1,7 +1,7 @@
 {
   "id": "telegram_digest",
   "app": "Telegram",
-  "description": "Silent read-only Telegram status and recent messages digest using declarative parameters.",
+  "description": "Silent read-only Telegram status and recent messages digest with parameter interpolation.",
   "params": {
     "limit": {
       "type": "integer",
@@ -24,5 +24,6 @@
         "limit": "{{limit}}"
       }
     }
-  ]
+  ],
+  "_sha256": "21b78ad13cd77a5ecbe28d6e6d1700a068aab2ba09296ed9384b9bf8d0917349"
 }

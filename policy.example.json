@@ -7,6 +7,13 @@
     "Microsoft Edge",
     "Finder"
   ],
+  "allowed_bundle_ids": [
+    "ru.keepcoder.Telegram",
+    "io.github.clash-verge-rev.clash-verge-rev",
+    "com.google.Chrome",
+    "com.microsoft.edgemac",
+    "com.apple.finder"
+  ],
   "blocked_apps": [
     "keychain access",
     "钥匙串访问",
@@ -16,13 +23,29 @@
     "passwords",
     "密码"
   ],
+  "blocked_bundle_ids": [
+    "com.apple.keychainaccess",
+    "com.1password.1password",
+    "com.agilebits.onepassword7",
+    "com.bitwarden.desktop",
+    "org.keepassxc.keepassxc",
+    "com.apple.passwords"
+  ],
+  "allow_untargeted_write": false,
   "allow_code_compile": false,
   "allow_applescript": true,
   "allow_cdp_eval": true,
-  "max_write_actions_per_minute": 120,
+  "allow_trusted_recipe_steps": false,
+  "allow_readonly_recipe_adapters": true,
+  "max_write_steps_per_minute": 120,
+  "max_write_steps_per_app_per_minute": 60,
+  "circuit_breaker_failures": 5,
+  "circuit_breaker_cooldown_sec": 30,
   "require_confirm_actions": [
     "send_message",
     "delete",
+    "purchase",
+    "password",
     "shutdown"
   ]
 }

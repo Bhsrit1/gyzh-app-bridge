@@ -28,7 +28,7 @@ func _dispatch(_ cmd: String, _ params: [String: Any]) -> [String: Any] {
     switch cmd {
     case "ping":
         return [
-            "ok": true, "pong": true, "version": "3.3.0",
+            "ok": true, "pong": true, "version": "3.3.1",
             "visionWarmupDone": visionWarmupDone,
             "refEpoch": axRefEpoch,
             "cachedRefs": axRefCache.count,
@@ -393,13 +393,22 @@ func _dispatch(_ cmd: String, _ params: [String: Any]) -> [String: Any] {
         if let q = params["app"] as? String, !q.isEmpty {
             let (app, err) = resolveAndCheckApp(q, isWrite: true)
             if let e = err { return e }
-            let check = verifyPointInAppWindow(x: x1, y: y1, targetApp: app!)
-            if !check.ok {
+            let checkStart = verifyPointInAppWindow(x: x1, y: y1, targetApp: app!)
+            if !checkStart.ok {
                 return [
                     "ok": false,
                     "policy_denied": true,
-                    "code": check.code ?? "COORD_OUT_OF_TARGET_WINDOW",
-                    "error": check.error ?? "Drag start coordinate ownership verification failed"
+                    "code": checkStart.code ?? "COORD_OUT_OF_TARGET_WINDOW",
+                    "error": checkStart.error ?? "Drag start coordinate ownership verification failed"
+                ]
+            }
+            let checkEnd = verifyPointInAppWindow(x: x2, y: y2, targetApp: app!)
+            if !checkEnd.ok {
+                return [
+                    "ok": false,
+                    "policy_denied": true,
+                    "code": checkEnd.code ?? "COORD_OUT_OF_TARGET_WINDOW",
+                    "error": checkEnd.error ?? "Drag end coordinate ownership verification failed"
                 ]
             }
         }
@@ -451,7 +460,7 @@ guard let firstCmd = args.first else {
 
 if firstCmd == "serve" {
     warmupVisionAsync()
-    emitLine(["ok": true, "ready": true, "version": "3.3.0", "pid": ProcessInfo.processInfo.processIdentifier])
+    emitLine(["ok": true, "ready": true, "version": "3.3.1", "pid": ProcessInfo.processInfo.processIdentifier])
     while let line = readLine() {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty { continue }

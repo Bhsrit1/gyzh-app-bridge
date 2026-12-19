@@ -1,5 +1,5 @@
 """
-Latency-Aware Interface Selection & Adaptive Router (v3.4-preview / router.py).
+Latency-Aware Interface Selection & Adaptive Router (v3.3.1 / router.py).
 When onboarding or calling any macOS app, ranks every discovered interface channel by:
   effective_cost_ms = measured_ms + foreground_penalty_ms + failure_penalty_ms
 Persists live EWMA latency & success metrics to `logs/channel_stats.json` so both

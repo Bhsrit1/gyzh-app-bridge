@@ -2,6 +2,22 @@
 
 All notable changes to `gyzh-app-bridge` are documented in this file.
 
+## [3.3.1] - 2026-12-19
+
+### Security & Native Core Hardening
+- **Strict Z-order occlusion check & drag endpoint verification**: `verifyPointInAppWindow` in `native/src/Common.swift` now rejects clicks/drags whenever the topmost visible window covering `(x, y)` is not the target app (`OCCLUDED_BY_PROTECTED_APP` or `OCCLUDED_BY_OTHER_WINDOW`), and `drag` validates both start `(x1, y1)` and end `(x2, y2)` coordinates.
+- **On-screen window selection fix**: `native/src/Capture.swift` now prioritizes `isOnScreen == true` windows and exact title matches over off-screen helper windows (e.g., WeChat 4.x hidden helper window).
+- **Pre-pinned built-in adapter hashes**: `policy.example.json` ships with `enforce_adapter_allowlist: true` and verified SHA-256 hashes for all 6 built-in adapters (`browser_cdp`, `clash_verge`, `macos_system`, `telegram`, `wechat`, `workbuddy`), guarded by regression test `test_33`.
+
+### Features & Adapters
+- **Latency-aware interface router (`src/router.py`)**: `app_probe` ranks discovered channels by `effective_cost_ms = measured_or_ewma_ms + foreground_penalty + failure_penalty` (~9.4 us pure routing) and persists live EWMA stats to `logs/channel_stats.json`.
+- **Zero-screenshot L1 WorkBuddy adapter (`adapters/workbuddy.py`)**: Direct SQLite/JSONL reads (<15 ms) + background Electron CDP IPC (`window.__wbInvoke`).
+- **Pure-background Telegram send (`adapters/telegram.py`)**: Uses `AXSetValue` + `AXPress` on the `Send` button with zero focus hijack.
+- **Safe WeChat 4.x adapter (`adapters/wechat.py`)**: Zero-injection Cmd+F + on-screen NPU OCR chat-header guard + focus restore.
+
+### Tests
+- Expanded headless test suite to **33 zero-warning unit tests** (`tests/test_unit.py`).
+
 ## [3.3.0] - 2026-12-19
 
 ### Breaking Changes

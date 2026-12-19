@@ -38,8 +38,15 @@
   "allow_trusted_recipe_steps": false,
   "allow_readonly_recipe_adapters": true,
   "recipe_sha256_allowlist": [],
-  "adapter_sha256_allowlist": {},
-  "enforce_adapter_allowlist": false,
+  "adapter_sha256_allowlist": {
+    "browser_cdp": "75cb8c0da45320862f23bb27a2dfe9acb114bbb9a84a456ca18d85788beb3f64",
+    "clash_verge": "d164e50f068b6235bf8b028eb198931a98357da96f4d4548515e48bf42a10f07",
+    "macos_system": "b3b49c3c0ec5cbe2453f98db7e8594e86a0e57ef9e7d75691416963563d553de",
+    "telegram": "b0af7ff85475ed2d086bfe11dbe1e0f401898fa4d92c8bdf7cd7b1d7c3766c9f",
+    "wechat": "04521be941042864f856c5f4197a030dd3e1ec40b9aa07e5bb7886ae8046fbcb",
+    "workbuddy": "865790b4cedfe87b3692f8dacd453e6f8d94e3e4cf81efd31d8c2097fa7bcdad"
+  },
+  "enforce_adapter_allowlist": true,
   "max_write_steps_per_minute": 120,
   "max_write_steps_per_app_per_minute": 60,
   "circuit_breaker_failures": 5,

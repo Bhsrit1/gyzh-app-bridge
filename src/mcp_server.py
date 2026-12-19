@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-gyzh-app-bridge v3.3.0: Hardened, Modular, Concurrent macOS Automation MCP Server.
+gyzh-app-bridge v3.3.1: Hardened, Modular, Concurrent macOS Automation MCP Server.
 Zero external Python dependencies.
 
 Upgrades in v3.2.0:
@@ -281,7 +281,7 @@ def tool_app_status(_args, _req_id=None):
     ]
     return {
         "ok": True,
-        "version": "3.3.0",
+        "version": "3.3.1",
         "frontmost": front if front.get("ok") else None,
         "worker": ping,
         "diagnostics": WORKER.diagnostics(),
@@ -1268,7 +1268,7 @@ def _handle_request(req: dict):
             "result": {
                 "protocolVersion": negotiated,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "gyzh-app-bridge", "version": "3.3.0"},
+                "serverInfo": {"name": "gyzh-app-bridge", "version": "3.3.1"},
                 "instructions": SERVER_INSTRUCTIONS,
             },
         })

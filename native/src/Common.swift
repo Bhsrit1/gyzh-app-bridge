@@ -190,11 +190,15 @@ func verifyPointInAppWindow(x: Double, y: Double, targetApp: NSRunningApplicatio
         if ownerPID == targetPID {
             return (true, nil, nil)
         }
-        // Check if an occluding window above target belongs to a blocked app
-        if let occluder = NSRunningApplication(processIdentifier: ownerPID),
-           let denied = checkWorkerPolicyForApp(occluder, isWrite: true) {
-            return (false, "OCCLUDED_BY_PROTECTED_APP", "Coordinate (\(Int(x)), \(Int(y))) is covered by protected window '\(occluder.localizedName ?? "")': \(denied)")
+        // Strict Z-order: the very first visible window covering (x, y) is NOT targetApp,
+        // so a real CGEvent click/drag at (x, y) would hit the occluding window instead.
+        if let occluder = NSRunningApplication(processIdentifier: ownerPID) {
+            if let denied = checkWorkerPolicyForApp(occluder, isWrite: true) {
+                return (false, "OCCLUDED_BY_PROTECTED_APP", "Coordinate (\(Int(x)), \(Int(y))) is covered by protected window '\(occluder.localizedName ?? "")': \(denied)")
+            }
+            return (false, "OCCLUDED_BY_OTHER_WINDOW", "Coordinate (\(Int(x)), \(Int(y))) is covered by another window '\(occluder.localizedName ?? "pid:\(ownerPID)")' above '\(targetName)'")
         }
+        return (false, "OCCLUDED_BY_OTHER_WINDOW", "Coordinate (\(Int(x)), \(Int(y))) is covered by another window (pid \(ownerPID)) above '\(targetName)'")
     }
 
     return (false, "COORD_OUT_OF_TARGET_WINDOW", "Coordinate (\(Int(x)), \(Int(y))) does not fall within any visible window of '\(targetName)' (pid \(targetPID))")

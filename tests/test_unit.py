@@ -524,6 +524,21 @@ for line in sys.stdin:
             ])
             self.assertEqual(ranked[0]["layer"], "L2_AX_SEMANTIC")
 
+    def test_33_policy_example_adapter_hashes_match_disk(self):
+        pe_path = os.path.join(ROOT_DIR, "policy.example.json")
+        with open(pe_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+        self.assertTrue(cfg.get("enforce_adapter_allowlist"), "policy.example.json must enforce adapter allowlist")
+        allowlist = cfg.get("adapter_sha256_allowlist") or {}
+        adapters_dir = os.path.join(ROOT_DIR, "adapters")
+        for fn in sorted(os.listdir(adapters_dir)):
+            if not fn.endswith(".py") or fn.startswith("_"):
+                continue
+            aid = fn[:-3]
+            self.assertIn(aid, allowlist, f"Built-in adapter '{aid}' missing from policy.example.json allowlist")
+            actual = policy.compute_file_sha256(os.path.join(adapters_dir, fn))
+            self.assertEqual(allowlist[aid], actual, f"SHA-256 mismatch for built-in adapter '{aid}'")
+
 
 if __name__ == "__main__":
     unittest.main()

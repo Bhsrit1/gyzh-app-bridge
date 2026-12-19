@@ -251,9 +251,40 @@ def run(action: str, params: dict, ctx: dict = None):
         res = _core("ax-set-value", {"app": "Telegram", "match": "Write a message", "role": "AXTextArea", "text": text, "enter": False})
         if not res.get("ok"):
             return res
+        time.sleep(0.12)
+        # Prefer pure background AXPress on the Send button (zero focus hijack, zero mouse)
+        btn_search = _core("ax-find", {"app": "Telegram", "match": "Send", "role": "AXButton", "topK": 5})
+        send_ref = None
+        for c in btn_search.get("candidates", []):
+            label = (c.get("desc") or c.get("title") or "").strip().lower()
+            if label in ("send", "send message"):
+                send_ref = c.get("ref")
+                break
+        if send_ref:
+            press = _core("ax-act-ref", {"ref": send_ref, "op": "press", "verify": False})
+            return {
+                "ok": press.get("ok", False),
+                "layer": "L2_AX_SEMANTIC",
+                "foregroundRequired": False,
+                "elapsedMs": round((time.time() - t0) * 1000, 1),
+                "sent": text,
+                "method": "AXPress_Send_Background",
+            }
+        # Fallback if Send button isn't exposed: focus -> enter -> restore
+        prev = _core("frontmost")
         _core("focus", {"app": "Telegram"})
         time.sleep(0.06)
-        hk = _core("hotkey", {"keys": "enter"})
-        return {"ok": hk.get("ok", False), "layer": "L1_TG_NATIVE_BRIDGE", "sent": text}
+        hk = _core("hotkey", {"app": "Telegram", "keys": "enter"})
+        if prev.get("ok") and prev.get("name"):
+            time.sleep(0.04)
+            _core("focus", {"app": prev["name"]})
+        return {
+            "ok": hk.get("ok", False),
+            "layer": "L2_AX_SEMANTIC",
+            "foregroundRequired": True,
+            "elapsedMs": round((time.time() - t0) * 1000, 1),
+            "sent": text,
+            "method": "Focus_Enter_Fallback",
+        }
 
     return {"ok": False, "error": f"Unknown action: {action}", "available": list(ADAPTER_META["actions"].keys())}

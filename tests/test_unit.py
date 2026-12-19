@@ -29,6 +29,7 @@ import mcp_server
 import policy
 import re_engine
 import recipe as recipe_mod
+import router as router_mod
 import worker as worker_mod
 
 
@@ -492,6 +493,36 @@ for line in sys.stdin:
                 proc.wait(timeout=3.0)
                 if proc.stdout:
                     proc.stdout.close()
+
+    def test_31_latency_router_picks_fastest_silent_interface(self):
+        with tempfile.TemporaryDirectory() as td:
+            sf = os.path.join(td, "channel_stats.json")
+            rt = router_mod.InterfaceRouter(sf)
+            # Record measured latencies: CDP 12ms vs slow AX 480ms vs foreground OCR 500ms
+            rt.record("WorkBuddy AI", "L1_CDP_IPC", 12.0, True, foreground_required=False)
+            rt.record("WorkBuddy AI", "L2_AX_SEMANTIC", 480.0, True, foreground_required=False)
+            rt.record("WorkBuddy AI", "L3_NPU_OCR_AND_TEMPLATE", 450.0, True, foreground_required=True)
+            ranked = rt.rank_channels("WorkBuddy AI", [
+                {"layer": "L3_NPU_OCR_AND_TEMPLATE"},
+                {"layer": "L2_AX_SEMANTIC"},
+                {"layer": "L1_CDP_IPC"},
+            ])
+            self.assertEqual(ranked[0]["layer"], "L1_CDP_IPC")
+            self.assertEqual(ranked[1]["layer"], "L2_AX_SEMANTIC")
+            self.assertEqual(ranked[2]["layer"], "L3_NPU_OCR_AND_TEMPLATE")
+
+    def test_32_latency_router_demotes_failing_channel_automatically(self):
+        with tempfile.TemporaryDirectory() as td:
+            rt = router_mod.InterfaceRouter(os.path.join(td, "stats.json"))
+            # Fast channel fails 3 times consecutively -> demoted below reliable AX channel
+            for _ in range(3):
+                rt.record("FlakyApp", "L1_CDP_IPC", 10.0, False)
+            rt.record("FlakyApp", "L2_AX_SEMANTIC", 120.0, True)
+            ranked = rt.rank_channels("FlakyApp", [
+                {"layer": "L1_CDP_IPC"},
+                {"layer": "L2_AX_SEMANTIC"},
+            ])
+            self.assertEqual(ranked[0]["layer"], "L2_AX_SEMANTIC")
 
 
 if __name__ == "__main__":

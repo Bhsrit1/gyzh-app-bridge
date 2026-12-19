@@ -34,12 +34,14 @@ import lease as lease_mod
 import policy
 import re_engine
 import recipe as recipe_mod
+import router as router_mod
 from worker import CORE_BIN, LOGS_DIR, CoreWorker, logger
 
 ADAPTERS_DIR = os.path.join(ROOT_DIR, "adapters")
 RECIPES_DIR = os.path.join(ROOT_DIR, "recipes")
 POLICY_FILE = os.path.join(ROOT_DIR, "policy.json")
 AUDIT_FILE = os.path.join(LOGS_DIR, "audit.jsonl")
+ROUTER_STATS_FILE = os.path.join(LOGS_DIR, "channel_stats.json")
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INSTRUCTIONS = (
@@ -52,6 +54,7 @@ POLICY = policy.PolicyEngine(POLICY_FILE)
 WORKER = CoreWorker(CORE_BIN, policy_provider=POLICY.export_for_worker)
 LEASE = lease_mod.InputLeaseManager(default_wait_sec=10.0, lock_path=os.path.join(LOGS_DIR, "input.lease.lock"))
 AUDIT = audit.AuditLog(AUDIT_FILE)
+ROUTER = router_mod.InterfaceRouter(ROUTER_STATS_FILE)
 SNAPSHOTS = compact.SnapshotStore()
 STDOUT_LOCK = threading.Lock()
 CANCELLED_IDS = set()
@@ -316,41 +319,96 @@ def tool_app_probe(args, _req_id=None):
     aid, aentry = match_adapter(app, bundle_id)
 
     channels = []
-    recommended = "L4_NEED_RE"
 
     if aid:
-        channels.append({"layer": "L1_ADAPTER", "adapter_id": aid, "actions": list(aentry["meta"]["actions"].keys())})
-        recommended = "L1_ADAPTER"
-
-    if core_probe.get("ok"):
-        if core_probe.get("isElectronOrCEF"):
-            channels.append({"layer": "L1_CDP_CANDIDATE", "note": "Electron/CEF app: attach via app_cdp_probe / app_cdp_eval"})
-            if recommended == "L4_NEED_RE":
-                recommended = "L1_CDP_CANDIDATE"
-        if core_probe.get("hasAppleScriptDictionary"):
-            channels.append({"layer": "L1_APPLESCRIPT", "note": "Exposes .sdef AppleScript dictionary"})
-            if recommended == "L4_NEED_RE":
-                recommended = "L1_APPLESCRIPT"
-        if core_probe.get("axSampleCount", 0) >= 3:
-            channels.append({"layer": "L2_AX_SEMANTIC", "sample_nodes": core_probe.get("axSampleCount", 0)})
-            if recommended in ("L4_NEED_RE", "L1_CDP_CANDIDATE"):
-                recommended = "L2_AX_SEMANTIC"
-        if core_probe.get("windows"):
-            channels.append({"layer": "L3_NPU_OCR_AND_TEMPLATE", "window_count": len(core_probe.get("windows", []))})
-            if recommended == "L4_NEED_RE":
-                recommended = "L3_NPU_OCR_AND_TEMPLATE"
+        channels.append({
+            "layer": "L1_ADAPTER",
+            "adapter_id": aid,
+            "actions": list(aentry["meta"]["actions"].keys()),
+            "background": True,
+        })
 
     auto_re = None
-    has_direct_l1 = any(c["layer"] in ("L1_ADAPTER", "L1_APPLESCRIPT") for c in channels)
-    if core_probe.get("ok") and not has_direct_l1:
+    if core_probe.get("ok"):
+        if core_probe.get("isElectronOrCEF"):
+            t_cdp = time.time()
+            eps = cdp.scan_cdp_ports()
+            cdp_ms = round((time.time() - t_cdp) * 1000.0, 1)
+            app_low = (core_probe.get("name") or app).lower()
+            matched_ep = None
+            for ep in eps:
+                for tab in ep.get("tabs", []):
+                    title_l = (tab.get("title") or "").lower()
+                    url_l = (tab.get("url") or "").lower()
+                    if any(tok and (tok in title_l or tok in url_l) for tok in app_low.split()):
+                        matched_ep = ep
+                        break
+                if matched_ep:
+                    break
+            if matched_ep:
+                channels.append({
+                    "layer": "L1_CDP_IPC",
+                    "port": matched_ep["port"],
+                    "measured_ms": cdp_ms,
+                    "background": True,
+                    "note": f"Live CDP debugging port {matched_ep['port']} detected; lowest-latency JS/IPC path",
+                })
+            else:
+                channels.append({
+                    "layer": "L1_CDP_CANDIDATE",
+                    "background": True,
+                    "note": "Electron/CEF app: expose live CDP via --remote-debugging-port=<port> for ~10ms silent IPC",
+                })
+        if core_probe.get("hasAppleScriptDictionary"):
+            channels.append({
+                "layer": "L1_APPLESCRIPT",
+                "background": True,
+                "note": "Exposes .sdef AppleScript dictionary (requires allow_applescript=true)",
+            })
+        if core_probe.get("axSampleCount", 0) >= 3:
+            channels.append({
+                "layer": "L2_AX_SEMANTIC",
+                "sample_nodes": core_probe.get("axSampleCount", 0),
+                "measured_ms": core_probe.get("workerMs"),
+                "background": True,
+            })
+        if core_probe.get("windows"):
+            channels.append({
+                "layer": "L3_NPU_OCR_AND_TEMPLATE",
+                "window_count": len(core_probe.get("windows", [])),
+                "background": False,
+            })
+
+        # Passive recon to discover local HTTP/Socket/SQLite interfaces for onboarding selection
         auto_re = re_engine.analyze_app(core_probe, deep=False)
+        if auto_re.get("listening_ports") or auto_re.get("unix_sockets"):
+            channels.append({
+                "layer": "L1_LOCAL_SOCKET_OR_HTTP",
+                "ports": auto_re.get("listening_ports", [])[:5],
+                "sockets": auto_re.get("unix_sockets", [])[:5],
+                "background": True,
+                "note": "Local listening TCP/Unix socket detected; prime candidate for <10ms L1 adapter",
+            })
+        if auto_re.get("sqlite_dbs"):
+            channels.append({
+                "layer": "L1_LOCAL_DB_OR_JSONL",
+                "dbs": auto_re.get("sqlite_dbs", [])[:5],
+                "background": True,
+                "note": "Local SQLite DB detected; prime candidate for <15ms read-only L1 adapter",
+            })
+
+    ranked = ROUTER.rank_channels(core_probe.get("name") or app, channels) if channels else []
+    recommended = ranked[0]["layer"] if ranked else "L4_NEED_RE"
+    has_direct_l1 = any(c["layer"] in ("L1_ADAPTER", "L1_CDP_IPC", "L1_APPLESCRIPT", "L1_LOCAL_SOCKET_OR_HTTP", "L1_LOCAL_DB_OR_JSONL") for c in ranked)
 
     return {
         "ok": True,
-        "app": app,
+        "app": core_probe.get("name") or app,
         "recommended_layer": recommended,
+        "selection_rule": "lowest effective_cost_ms = measured_or_ewma_ms + foreground_penalty + failure_penalty",
         "has_direct_l1": has_direct_l1,
-        "available_channels": channels,
+        "available_channels": ranked,
+        "historical_stats": ROUTER.get_app_stats(core_probe.get("name") or app),
         "auto_re_recon": auto_re,
         "probe_detail": core_probe,
     }
@@ -1227,6 +1285,17 @@ def _handle_request(req: dict):
         t0 = time.time()
         if not fn:
             err_body = {"ok": False, "error": f"Unknown tool: {name}"}
+            if isinstance(res, dict) and not res.get("policy_denied"):
+                layer = res.get("layer")
+                target_app = arguments.get("app") or arguments.get("adapter") or ""
+                if layer and target_app:
+                    ROUTER.record(
+                        target_app,
+                        str(layer),
+                        dt,
+                        ok_flag,
+                        foreground_required=bool(res.get("foregroundRequired", False)),
+                    )
             AUDIT.record(name, arguments, "error", False, 0.0, result_summary=err_body)
             send_msg({
                 "jsonrpc": "2.0",
@@ -1241,6 +1310,17 @@ def _handle_request(req: dict):
             dt = round((time.time() - t0) * 1000, 1)
             deny_body = {"ok": False, "policy_denied": True, "error": err_pol}
             logger.warning("POLICY_DENY tool=%s app=%s reason=%s", name, arguments.get("app", "-"), err_pol)
+            if isinstance(res, dict) and not res.get("policy_denied"):
+                layer = res.get("layer")
+                target_app = arguments.get("app") or arguments.get("adapter") or ""
+                if layer and target_app:
+                    ROUTER.record(
+                        target_app,
+                        str(layer),
+                        dt,
+                        ok_flag,
+                        foreground_required=bool(res.get("foregroundRequired", False)),
+                    )
             AUDIT.record(name, arguments, "deny", False, dt, result_summary={"error": err_pol})
             send_msg({
                 "jsonrpc": "2.0",
@@ -1256,6 +1336,17 @@ def _handle_request(req: dict):
                 res.setdefault("toolMs", dt)
             ok_flag = bool(res.get("ok")) if isinstance(res, dict) else False
             decision = "deny" if (isinstance(res, dict) and res.get("policy_denied")) else ("allow" if ok_flag else "error")
+            if isinstance(res, dict) and not res.get("policy_denied"):
+                layer = res.get("layer")
+                target_app = arguments.get("app") or arguments.get("adapter") or ""
+                if layer and target_app:
+                    ROUTER.record(
+                        target_app,
+                        str(layer),
+                        dt,
+                        ok_flag,
+                        foreground_required=bool(res.get("foregroundRequired", False)),
+                    )
             AUDIT.record(
                 name,
                 arguments,
@@ -1277,6 +1368,17 @@ def _handle_request(req: dict):
         except Exception as e:
             dt = round((time.time() - t0) * 1000, 1)
             logger.exception("tool=%s failed: %s", name, e)
+            if isinstance(res, dict) and not res.get("policy_denied"):
+                layer = res.get("layer")
+                target_app = arguments.get("app") or arguments.get("adapter") or ""
+                if layer and target_app:
+                    ROUTER.record(
+                        target_app,
+                        str(layer),
+                        dt,
+                        ok_flag,
+                        foreground_required=bool(res.get("foregroundRequired", False)),
+                    )
             AUDIT.record(name, arguments, "error", False, dt, result_summary={"error": str(e)})
             send_msg({
                 "jsonrpc": "2.0",

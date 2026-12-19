@@ -26,10 +26,20 @@ func captureWithSCK(appQuery: String?, windowTitle: String?) -> CaptureResult? {
                     $0.frame.width >= 100 && $0.frame.height >= 100
                 }
                 if let wt = windowTitle, !wt.isEmpty {
-                    let filtered = candidates.filter { ($0.title ?? "").lowercased().contains(wt.lowercased()) }
-                    if !filtered.isEmpty { candidates = filtered }
+                    let wtl = wt.lowercased()
+                    let exact = candidates.filter { ($0.title ?? "").lowercased() == wtl }
+                    if !exact.isEmpty {
+                        candidates = exact
+                    } else {
+                        let filtered = candidates.filter { ($0.title ?? "").lowercased().contains(wtl) }
+                        if !filtered.isEmpty { candidates = filtered }
+                    }
                 }
-                candidates.sort { ($0.frame.width * $0.frame.height) > ($1.frame.width * $1.frame.height) }
+                // Prefer on-screen visible windows over hidden/off-screen helper windows (e.g. WeChat 4.x)
+                candidates.sort {
+                    if $0.isOnScreen != $1.isOnScreen { return $0.isOnScreen && !$1.isOnScreen }
+                    return ($0.frame.width * $0.frame.height) > ($1.frame.width * $1.frame.height)
+                }
                 guard let win = candidates.first else { return }
 
                 let filter = SCContentFilter(desktopIndependentWindow: win)

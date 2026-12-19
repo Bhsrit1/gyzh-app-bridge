@@ -461,13 +461,13 @@ for line in sys.stdin:
 
     def test_29_input_lease_renew_extends_ttl(self):
         mgr = lease_mod.InputLeaseManager(default_wait_sec=0.05)
-        ls = mgr.acquire(owner="long_batch", wait_sec=0.1, ttl_sec=0.18)
+        ls = mgr.acquire(owner="long_batch", wait_sec=0.1, ttl_sec=0.45)
         try:
-            time.sleep(0.10)
+            time.sleep(0.25)
             self.assertTrue(mgr.renew(ls["lease_id"]))
-            time.sleep(0.10)  # Total 0.20s > original 0.18s TTL, still held thanks to renew
+            time.sleep(0.25)  # Total 0.50s > original 0.45s TTL, still held (~0.20s left) thanks to renew
             with self.assertRaises(lease_mod.InputLeaseError):
-                mgr.acquire(owner="intruder", wait_sec=0.03)
+                mgr.acquire(owner="intruder", wait_sec=0.04)
         finally:
             mgr.release(ls["lease_id"])
 
